@@ -50,9 +50,9 @@ impl Log {
                         response.consume(payload["deltas"].as_array().context("missing deltas")?)?
                     }
                     "attempt_settled" => {
-                        let text = std::mem::take(&mut response).finish()?;
+                        let message = std::mem::take(&mut response).finish()?;
                         ensure!(
-                            payload["text"] == text,
+                            payload == message,
                             "recorded deltas disagree with settlement"
                         );
                     }

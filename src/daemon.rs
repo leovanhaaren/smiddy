@@ -1,12 +1,12 @@
 use super::*;
-use crate::{log::Log, provider::Request};
+use crate::log::Log;
 use rusqlite::OptionalExtension;
 use std::{
     fs::File,
     io::ErrorKind,
     os::unix::{net::UnixListener, process::CommandExt},
     process::{Command, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::Arc,
     thread,
     time::Instant,
 };
@@ -119,15 +119,7 @@ pub fn stop(paths: &Paths, restart: bool) -> Result<()> {
     Ok(())
 }
 
-type Shared = Arc<Mutex<Log>>;
-fn database(db: &Shared) -> Result<std::sync::MutexGuard<'_, Log>> {
-    db.lock()
-        .map_err(|_| anyhow::anyhow!("event writer unavailable; run smiddy daemon restart"))
-}
-fn open(kind: &str) -> bool {
-    matches!(kind, "attempt_started" | "chunk_batch")
-}
-
+use crate::agent::{Shared, database};
 fn submit(paths: &Paths, db: &Shared, p: &Value) -> Result<i64> {
     let log = database(db)?;
     let id = p["request_id"]
@@ -146,22 +138,18 @@ fn submit(paths: &Paths, db: &Shared, p: &Value) -> Result<i64> {
         return Ok(existing);
     }
     let (last, _, kind, _) = log.head()?;
-    ensure!(!open(&kind), "a reply is in progress");
+    ensure!(!agent::active(&log, &kind)?, "a reply is in progress");
     let text = p["text"]
         .as_str()
         .filter(|s| !s.trim().is_empty() && s.len() <= 16000)
         .context("prompt must be 1-16000 bytes")?;
     let (config, system) = provider::settings(paths, p["provider"].as_str())?;
-    if let Ok(key) = env::var("EXPLABS_API_KEY")
-        && !key.is_empty()
-    {
-        ensure!(
-            ![text, id, &system, &config.to_string()]
-                .iter()
-                .any(|s| s.contains(&key)),
-            "refusing to log credential"
-        );
-    }
+    let cwd = match p.get("cwd") {
+        Some(v) => PathBuf::from(v.as_str().context("invalid project path")?),
+        None => env::current_dir()?,
+    };
+    ensure!(cwd.is_absolute() && cwd.is_dir(), "invalid project path");
+    agent::check_secret(&json!([text, id, system, config, cwd]))?;
     if config["name"] == "explabs" {
         ensure!(
             env::var("EXPLABS_API_KEY")
@@ -172,121 +160,11 @@ fn submit(paths: &Paths, db: &Shared, p: &Value) -> Result<i64> {
     let turn = last + 1;
     let tx = log.0.unchecked_transaction()?;
     log.append(turn, 1, "user", json!({"request_id":id,"text":text}))?;
-    let intent = json!({"system":log.blob(&system)?,"config":log.blob(&config.to_string())?,"context":log.context()?});
+    let intent = agent::intent(&log, paths, &config, &system, &cwd)?;
     log.append(turn, 1, "attempt_started", intent.clone())?;
     tx.commit()?;
-    launch(db, turn, 1, intent);
+    agent::launch(db, (turn, 1, 1), intent, None);
     Ok(turn)
-}
-fn recover(db: &Shared) -> Result<()> {
-    let log = database(db)?;
-    let (turn, n, kind, _) = log.head()?;
-    if !open(&kind) {
-        return Ok(());
-    }
-    let raw: String = log.0.query_row(
-        "SELECT payload FROM events WHERE session_id=1 AND kind='attempt_started' ORDER BY seq DESC LIMIT 1",
-        [],
-        |r| r.get(0),
-    )?;
-    let mut intent: Value = serde_json::from_str(&raw)?;
-    if let Some(id) = intent["blob_id"].as_str() {
-        intent = serde_json::from_str(&log.get(id)?)?
-    }
-    let cfg: Value = serde_json::from_str(
-        &log.get(
-            intent["config"]
-                .as_str()
-                .context("missing config reference")?,
-        )?,
-    )?;
-    let tx = log.0.unchecked_transaction()?;
-    log.append(turn, n, "attempt_interrupted", json!({}))?;
-    if n <= cfg["retry_cap"].as_i64().context("invalid retry cap")? {
-        log.append(turn, n + 1, "attempt_started", intent.clone())?;
-        tx.commit()?;
-        launch(db, turn, n + 1, intent);
-    } else {
-        log.append(
-            turn,
-            n,
-            "attempt_failed",
-            json!({"text":"Retry limit reached"}),
-        )?;
-        tx.commit()?;
-    }
-    Ok(())
-}
-fn launch(db: &Shared, turn: i64, n: i64, intent: Value) {
-    let db = db.clone();
-    thread::spawn(move || {
-        if let Err(error) = consume(&db, turn, n, intent)
-            && let Ok(log) = database(&db)
-        {
-            // Never retain raw HTTP errors: URLs, response bodies and headers are untrusted.
-            let cause = if let Some(http) = error.downcast_ref::<reqwest::Error>() {
-                if let Some(status) = http.status() {
-                    format!("provider HTTP {}", status.as_u16())
-                } else if http.is_timeout() {
-                    "provider timeout".into()
-                } else {
-                    "provider connection failed".into()
-                }
-            } else if error.is::<serde_json::Error>() {
-                "invalid JSON".into()
-            } else if error.is::<env::VarError>() {
-                "missing daemon credentials".into()
-            } else {
-                "invalid or incomplete response".into()
-            };
-            let _ = log.append(
-                turn,
-                n,
-                "attempt_failed",
-                json!({"text":format!("Reply failed: {cause}")}),
-            );
-        }
-    });
-}
-
-fn consume(db: &Shared, turn: i64, n: i64, intent: Value) -> Result<()> {
-    let request = {
-        let log = database(db)?;
-        Request {
-            config: serde_json::from_str(
-                &log.get(
-                    intent["config"]
-                        .as_str()
-                        .context("missing config reference")?,
-                )?,
-            )?,
-            messages: log.messages(
-                1,
-                &intent["context"],
-                intent["system"]
-                    .as_str()
-                    .context("missing prompt reference")?,
-            )?,
-        }
-    };
-    let start = Instant::now();
-    let (tx, rx) = mpsc::sync_channel(64);
-    let worker = thread::spawn(move || request.stream(start, tx));
-    let mut reply = provider::Response::default();
-    crate::batch::drain(
-        || start.elapsed(),
-        |timeout| rx.recv_timeout(timeout),
-        |chunks| {
-            reply.consume(chunks)?;
-            database(db)?.append(turn, n, "chunk_batch", json!({"deltas":chunks}))
-        },
-    )?;
-    worker
-        .join()
-        .map_err(|_| anyhow::anyhow!("provider stopped"))??;
-    let text = reply.finish()?;
-    database(db)?.append(turn, n, "attempt_settled", json!({"text":text}))?;
-    Ok(())
 }
 
 fn handle(paths: &Paths, db: &Shared, r: &Value) -> Result<Value> {
@@ -296,14 +174,17 @@ fn handle(paths: &Paths, db: &Shared, r: &Value) -> Result<Value> {
     }
     // Lifecycle methods must survive a version change so explicit restart works.
     if r["method"] == "stop" {
+        tools::stop();
         fs::remove_file(paths.socket())?;
         return Ok(json!(true));
     }
     ensure!(r["v"] == 1, "protocol mismatch; run smiddy daemon restart");
     Ok(match r["method"].as_str().unwrap_or_default() {
         "attach" => {
-            let (turn, attempt, kind, cursor) = database(db)?.head()?;
-            json!({"session":1,"turn":turn,"attempt":attempt,"kind":kind,"cursor":cursor})
+            let log = database(db)?;
+            let (turn, attempt, kind, cursor) = log.head()?;
+            let attention:bool=log.0.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE session_id=1 AND kind='tool_finished' AND json_extract(payload,'$.attention')=1)",[],|r|r.get(0))?;
+            json!({"session":1,"turn":turn,"attempt":attempt,"kind":kind,"cursor":cursor,"attention":attention})
         }
         "events" => database(db)?.next(p["after_seq"].as_i64().context("missing cursor")?)?,
         "cursor" => json!(database(db)?.cursor(p["session"].as_i64().context("missing session")?)?),
@@ -366,8 +247,8 @@ pub fn serve(paths: Paths) -> Result<()> {
         .open(paths.data.join("writer.lock"))?;
     writer.try_lock().context("data directory in use")?;
     provider::defaults(&paths)?;
-    let db = Arc::new(Mutex::new(Log::open(&paths.data)?));
-    recover(&db)?;
+    let db = Arc::new(std::sync::Mutex::new(Log::open(&paths.data)?));
+    agent::recover(&db)?;
     let paths = Arc::new(paths);
     for stream in UnixListener::bind(paths.socket())?.incoming() {
         let stream = stream?;

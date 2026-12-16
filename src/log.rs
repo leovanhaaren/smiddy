@@ -115,7 +115,8 @@ impl Log {
         Ok(self
             .0
             .prepare(
-                "SELECT seq FROM events WHERE session_id=1 AND kind IN ('user','attempt_settled') ORDER BY seq",
+                "SELECT seq FROM events WHERE session_id=1 AND (kind IN ('user','attempt_settled')
+                 OR (kind='tool_finished' AND (json_extract(payload,'$.name') IS NOT NULL OR json_extract(payload,'$.blob_id') IS NOT NULL))) ORDER BY seq",
             )?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
