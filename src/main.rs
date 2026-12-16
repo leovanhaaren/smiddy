@@ -1,8 +1,10 @@
 mod batch;
 mod bench;
 mod daemon;
+mod inspector;
 mod log;
 mod provider;
+mod replay;
 mod tui;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -79,6 +81,58 @@ impl Wire {
         self.0.get_mut().write_all(frame.as_bytes())?;
         Ok(())
     }
+    fn expand(&mut self, e: &mut Value) -> Result<()> {
+        if let Some(id) = e["payload"]["blob_id"].as_str() {
+            let mut raw = String::new();
+            let mut offset = 0;
+            loop {
+                let r = self.call("blob", json!({"id":id,"offset":offset}))?;
+                let part = r["part"].as_str().context("missing blob")?;
+                raw.push_str(part);
+                offset += part.chars().count();
+                if r["total"] == offset {
+                    break;
+                }
+                ensure!(!part.is_empty(), "truncated blob");
+            }
+            e["payload"] = serde_json::from_str(&raw)?;
+        }
+
+        Ok(())
+    }
+    fn page(&mut self, session: i64, after: i64, end: i64) -> Result<Vec<Value>> {
+        let Value::Array(events) = self.call(
+            "page",
+            json!({"session":session,"after_seq":after,"end":end}),
+        )?
+        else {
+            bail!("missing page")
+        };
+        Ok(events)
+    }
+    fn export(&mut self, session: i64) -> Result<()> {
+        let end = self
+            .call("cursor", json!({"session":session}))?
+            .as_i64()
+            .context("missing cursor")?;
+        let mut after = 0;
+        let mut out = std::io::stdout().lock();
+        while after < end {
+            let events = self.page(session, after, end)?;
+            ensure!(!events.is_empty(), "missing events");
+            for event in events {
+                after += 1;
+                ensure!(event["seq"] == after, "event gap");
+                if let Err(e) = writeln!(out, "{event}") {
+                    if e.kind() == std::io::ErrorKind::BrokenPipe {
+                        return Ok(());
+                    }
+                    return Err(e.into());
+                }
+            }
+        }
+        Ok(())
+    }
     fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         self.send(json!({"v":1,"id":1,"method":method,"params":params}))?;
         let mut reply = self.read()?;
@@ -114,10 +168,19 @@ fn main() -> Result<()> {
             println!("{}", daemon::attach(&paths)?.call("hello", json!({}))?);
             Ok(())
         }
-        [] => tui::run(paths, None),
-        ["--provider", name @ ("sim" | "explabs")] => tui::run(paths, Some(name)),
+        ["log", "--session", id, "--json"] => daemon::attach(&paths)?.export(id.parse()?),
+        ["replay", "--session", id, "--provider", "sim"] => {
+            println!(
+                "{}",
+                daemon::attach(&paths)?.call("replay", json!({"session":id.parse::<i64>()?}))?
+            );
+            Ok(())
+        }
+        ["--session", id] => tui::run(paths, None, id.parse()?),
+        [] => tui::run(paths, None, 1),
+        ["--provider", name @ ("sim" | "explabs")] => tui::run(paths, Some(name), 1),
         _ => bail!(
-            "usage: smiddy [--provider sim|explabs] | status | daemon [stop|restart] | bench ..."
+            "usage: smiddy [--provider sim|explabs] | --session ID | log --session ID --json | replay --session ID --provider sim | status | daemon [stop|restart] | bench ..."
         ),
     }
 }

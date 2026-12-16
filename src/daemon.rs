@@ -137,7 +137,7 @@ fn submit(paths: &Paths, db: &Shared, p: &Value) -> Result<i64> {
     if let Some(existing) = log
         .0
         .query_row(
-            "SELECT turn FROM events WHERE kind='user' AND json_extract(payload,'$.request_id')=?",
+            "SELECT turn FROM events WHERE session_id=1 AND kind='user' AND json_extract(payload,'$.request_id')=?",
             [id],
             |r| r.get(0),
         )
@@ -185,7 +185,7 @@ fn recover(db: &Shared) -> Result<()> {
         return Ok(());
     }
     let raw: String = log.0.query_row(
-        "SELECT payload FROM events WHERE kind='attempt_started' ORDER BY seq DESC LIMIT 1",
+        "SELECT payload FROM events WHERE session_id=1 AND kind='attempt_started' ORDER BY seq DESC LIMIT 1",
         [],
         |r| r.get(0),
     )?;
@@ -261,6 +261,7 @@ fn consume(db: &Shared, turn: i64, n: i64, intent: Value) -> Result<()> {
                 )?,
             )?,
             messages: log.messages(
+                1,
                 &intent["context"],
                 intent["system"]
                     .as_str()
@@ -271,37 +272,19 @@ fn consume(db: &Shared, turn: i64, n: i64, intent: Value) -> Result<()> {
     let start = Instant::now();
     let (tx, rx) = mpsc::sync_channel(64);
     let worker = thread::spawn(move || request.stream(start, tx));
-    let mut text = String::new();
-    let mut reasoning = String::new();
-    let secret = env::var("EXPLABS_API_KEY").ok().filter(|s| !s.is_empty());
+    let mut reply = provider::Response::default();
     crate::batch::drain(
         || start.elapsed(),
         |timeout| rx.recv_timeout(timeout),
         |chunks| {
-            for delta in chunks {
-                let target = if delta["kind"] == "text" {
-                    &mut text
-                } else {
-                    &mut reasoning
-                };
-                let before = target.len();
-                target.push_str(delta["text"].as_str().unwrap());
-                if let Some(key) = &secret {
-                    ensure!(
-                        !target.as_bytes()[before.saturating_sub(key.len())..]
-                            .windows(key.len())
-                            .any(|x| x == key.as_bytes()),
-                        "credential in stream"
-                    );
-                }
-            }
+            reply.consume(chunks)?;
             database(db)?.append(turn, n, "chunk_batch", json!({"deltas":chunks}))
         },
     )?;
     worker
         .join()
         .map_err(|_| anyhow::anyhow!("provider stopped"))??;
-    ensure!(!text.is_empty(), "empty response");
+    let text = reply.finish()?;
     database(db)?.append(turn, n, "attempt_settled", json!({"text":text}))?;
     Ok(())
 }
@@ -323,6 +306,15 @@ fn handle(paths: &Paths, db: &Shared, r: &Value) -> Result<Value> {
             json!({"session":1,"turn":turn,"attempt":attempt,"kind":kind,"cursor":cursor})
         }
         "events" => database(db)?.next(p["after_seq"].as_i64().context("missing cursor")?)?,
+        "cursor" => json!(database(db)?.cursor(p["session"].as_i64().context("missing session")?)?),
+        "page" => Value::Array(database(db)?.page(
+            p["session"].as_i64().context("missing session")?,
+            p["after_seq"].as_i64().context("missing cursor")?,
+            p["end"].as_i64().context("missing end")?,
+        )?),
+        "replay" => {
+            json!({"session":database(db)?.replay(p["session"].as_i64().context("missing session")?)?})
+        }
         "blob" => {
             let log = database(db)?;
             let id = p["id"].as_str().context("missing id")?;

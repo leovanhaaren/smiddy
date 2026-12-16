@@ -76,6 +76,38 @@ pub struct Request {
     pub config: Value,
     pub messages: Vec<Value>,
 }
+#[derive(Default)]
+pub struct Response {
+    text: String,
+    reasoning: String,
+}
+impl Response {
+    pub fn consume(&mut self, chunks: &[Value]) -> Result<()> {
+        let secret = env::var("EXPLABS_API_KEY").ok().filter(|s| !s.is_empty());
+        for delta in chunks {
+            let target = if delta["kind"] == "text" {
+                &mut self.text
+            } else {
+                &mut self.reasoning
+            };
+            let before = target.len();
+            target.push_str(delta["text"].as_str().context("missing delta text")?);
+            if let Some(key) = &secret {
+                ensure!(
+                    !target.as_bytes()[before.saturating_sub(key.len())..]
+                        .windows(key.len())
+                        .any(|x| x == key.as_bytes()),
+                    "credential in stream"
+                );
+            }
+        }
+        Ok(())
+    }
+    pub fn finish(self) -> Result<String> {
+        ensure!(!self.text.is_empty(), "empty response");
+        Ok(self.text)
+    }
+}
 type Emit = SyncSender<Value>;
 fn decode(data: &str, start: Instant, tx: &Emit) -> Result<bool> {
     if data.trim() == "[DONE]" {
