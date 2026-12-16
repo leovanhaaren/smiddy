@@ -80,13 +80,13 @@ impl View {
             ensure!(!events.is_empty(), "event gap");
             for mut e in events {
                 ensure!(e["seq"] == self.cursor + 1, "event gap");
-                self.inspector.append(&e)?;
                 if matches!(
                     e["event"].as_str(),
                     Some("user" | "attempt_settled" | "attempt_failed" | "chunk_batch")
                 ) {
                     wire.expand(&mut e)?;
                 }
+                self.inspector.append(&e)?;
                 let p = &e["payload"];
                 let text = p["text"].as_str().unwrap_or_default();
                 match e["event"].as_str().unwrap_or_default() {
@@ -166,10 +166,10 @@ impl Client<'_> {
         self.view.error.clear();
         r["turn"].as_i64().context("missing turn")
     }
-    fn key(&mut self, k: event::KeyEvent) -> Result<()> {
+    fn key(&mut self, k: event::KeyEvent) {
         if k.code == KeyCode::Char('t') && k.modifiers.contains(KeyModifiers::CONTROL) {
             self.view.inspector.open(self.view.anchor);
-            return Ok(());
+            return;
         }
         if self.view.inspector.active() {
             return self
@@ -212,7 +212,6 @@ impl Client<'_> {
             }
             _ => {}
         }
-        Ok(())
     }
     fn interactive(&mut self) -> Result<()> {
         let mut terminal = ratatui::init();
@@ -233,7 +232,7 @@ impl Client<'_> {
                     if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
                         break;
                     }
-                    self.key(k)?;
+                    self.key(k);
                 }
             }
             Ok(())
@@ -301,7 +300,7 @@ impl Client<'_> {
             };
             if let Some(k) = key {
                 self.refresh()?;
-                self.key(k)?;
+                self.key(k);
                 draw(&self.view)?;
                 continue;
             }

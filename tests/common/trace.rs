@@ -113,7 +113,17 @@ impl Screen {
             let key = if n != attempt {
                 frames.push(self.select(
                     if attempt == 0 { RIGHT } else { DOWN },
-                    &format!("Attempt {n}"),
+                    &format!(
+                            "Attempt {n}  {}",
+                            if events
+                                .iter()
+                                .any(|x| x["attempt"] == n && x["event"] == "attempt_interrupted")
+                            {
+                                "interrupted"
+                            } else {
+                                "settled"
+                            }
+                        ),
                 ));
                 attempt = n;
                 RIGHT

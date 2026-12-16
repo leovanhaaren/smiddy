@@ -94,19 +94,42 @@ fn replay_validates_batches_and_rolls_back_on_divergence() {
     let h = common::Home::new();
     h.prompt("sim");
     let db = Connection::open(h.db()).unwrap();
-    db.execute("INSERT INTO events SELECT 1,max(seq)+1,'attempt_settled',1,1,1,NULL,123,json_object('text','unrecorded') FROM events",[]).unwrap();
-    assert!(
-        !h.cmd()
+    // Fault-inject a different destination context without touching source events.
+    db.execute_batch(
+        "CREATE TRIGGER different_context AFTER INSERT ON events
+        WHEN new.session_id<>1 AND new.kind='user' BEGIN
+            UPDATE events SET payload=json_object('text','different')
+            WHERE session_id=new.session_id AND seq=new.seq;
+        END;",
+    )
+    .unwrap();
+    let fails = |expected: &str| {
+        let out = h
+            .cmd()
             .args(["replay", "--session", "1", "--provider", "sim"])
             .output()
-            .unwrap()
-            .status
-            .success()
-    );
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM sessions", [], |r| r
-            .get::<_, usize>(0))
-            .unwrap(),
-        1
-    );
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(expected),
+            "{out:?}"
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM sessions", [], |r| r
+                .get::<_, usize>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM events WHERE session_id<>1", [], |r| r
+                .get::<_, usize>(0))
+                .unwrap(),
+            0
+        );
+    };
+    fails("replay context diverged");
+    db.execute_batch("DROP TRIGGER different_context;
+        INSERT INTO events SELECT 1,max(seq)+1,'chunk_batch',1,1,1,NULL,123,json_object('deltas',json_array(json_object('kind','text','text','recorded','us',5))) FROM events;
+        INSERT INTO events SELECT 1,max(seq)+1,'attempt_settled',1,1,1,NULL,123,json_object('text','unrecorded') FROM events;").unwrap();
+    fails("recorded deltas disagree with settlement");
 }

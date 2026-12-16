@@ -55,7 +55,6 @@ impl Log {
                             payload["text"] == text,
                             "recorded deltas disagree with settlement"
                         );
-                        payload["text"] = json!(text);
                     }
                     "attempt_interrupted" | "attempt_failed" | "tool_started" | "tool_finished" => {
                     }

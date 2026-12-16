@@ -171,17 +171,19 @@ fn main() -> Result<()> {
         }
         ["log", "--session", id, "--json"] => daemon::attach(&paths)?.export(id.parse()?),
         ["replay", "--session", id, "--provider", "sim"] => {
-            println!(
-                "{}",
-                daemon::attach(&paths)?.call("replay", json!({"session":id.parse::<i64>()?}))?
-            );
+            let id = id.parse::<i64>()?;
+            let mut wire = daemon::attach(&paths)?;
+            // A replay commits atomically and can take longer than an idle RPC.
+            // Wait for its actual outcome rather than encouraging duplicate retries.
+            wire.0.get_mut().set_read_timeout(None)?;
+            println!("{}", wire.call("replay", json!({"session":id}))?);
             Ok(())
         }
         ["--session", id] => tui::run(paths, None, id.parse()?),
         [] => tui::run(paths, None, 1),
         ["--provider", name @ ("sim" | "explabs")] => tui::run(paths, Some(name), 1),
         _ => bail!(
-            "usage: smiddy [--provider sim|explabs] | --session ID | log --session ID --json | replay --session ID --provider sim | status | daemon [stop|restart] | bench ..."
+            "usage: smiddy [--provider sim|explabs] | --session ID | log --session ID --json (JSON Lines) | replay --session ID --provider sim | status | daemon [stop|restart] | bench ..."
         ),
     }
 }

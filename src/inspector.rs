@@ -26,6 +26,7 @@ pub struct Inspector {
     follow: bool,
     detail: String,
     scroll: u16,
+    live_batch: String,
 }
 impl Inspector {
     pub fn append(&mut self, e: &Value) -> Result<()> {
@@ -51,6 +52,39 @@ impl Inspector {
             }
         }
         let kind = e["event"].as_str().context("missing event")?;
+        if changed || kind == "attempt_started" {
+            self.live_batch.clear();
+        }
+        if kind == "chunk_batch" {
+            self.live_batch = e["payload"]["deltas"]
+                .as_array()
+                .and_then(|d| d.last())
+                .map(|d| {
+                    let preview: String = d["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(100)
+                        .collect();
+                    format!(
+                        "Latest delta: +{} us  {}  {:?}",
+                        d["us"],
+                        d["kind"].as_str().unwrap_or("?"),
+                        preview
+                    )
+                })
+                .unwrap_or_default();
+        }
+        let outcome = match kind {
+            "attempt_settled" => Some("settled"),
+            "attempt_failed" => Some("failed"),
+            "attempt_interrupted" => Some("interrupted"),
+            "attempt_started" => Some("streaming"),
+            _ => None,
+        };
+        if let Some(state) = outcome {
+            self.nodes[self.ancestors[2]].label = format!("Attempt {}  {state}", self.path[2]);
+        }
         self.push(3, format!("#{seq} {kind}"), seq);
         self.push(4, format!("Raw event #{seq}"), seq);
         for i in self.ancestors {
@@ -78,6 +112,8 @@ impl Inspector {
         self.selected.is_some() || self.follow
     }
     pub fn open(&mut self, turn: Option<usize>) {
+        // Each user event starts exactly one turn in both projections.
+        debug_assert!(turn.is_none_or(|k| k < self.turns.len()));
         self.follow = turn.is_none();
         self.selected = turn
             .and_then(|k| self.turns.get(k))
@@ -103,7 +139,13 @@ impl Inspector {
         }
         Some(prev)
     }
-    pub fn key(&mut self, key: KeyCode, wire: &mut Wire, session: i64) -> Result<()> {
+    pub fn key(&mut self, key: KeyCode, wire: &mut Wire, session: i64) {
+        if let Err(e) = self.navigate(key, wire, session) {
+            self.detail = format!("Could not load event: {e}");
+            self.scroll = 0;
+        }
+    }
+    fn navigate(&mut self, key: KeyCode, wire: &mut Wire, session: i64) -> Result<()> {
         if key == KeyCode::Esc {
             self.follow = false;
             self.selected = None;
@@ -145,6 +187,7 @@ impl Inspector {
         self.follow = false;
         if let Some(next) = next {
             let node = &self.nodes[next];
+            self.selected = Some(next);
             self.detail = if node.depth >= 3 {
                 let mut event = wire
                     .page(session, node.seq - 1, node.seq)?
@@ -177,7 +220,6 @@ impl Inspector {
                 String::new()
             };
             self.scroll = 0;
-            self.selected = Some(next);
         }
         Ok(())
     }
@@ -224,13 +266,35 @@ impl Inspector {
             .collect::<Vec<_>>()
             .join("\n");
         f.render_widget(Paragraph::new(lines), tree);
-        let p = Paragraph::new(self.detail.as_str()).wrap(Wrap { trim: false });
+        let node = &self.nodes[selected];
+        let summary;
+        let body = if node.depth < 3 {
+            let last = &self.nodes[node.end - 2];
+            let attempt = &self.nodes[last.parent.expect("event belongs to attempt")];
+            let preview = if node.end == self.nodes.len() {
+                self.live_batch.as_str()
+            } else {
+                ""
+            };
+            summary = format!(
+                "{} events   {}   Latest: {}\n{preview}",
+                last.seq - node.seq + 1,
+                attempt.label,
+                last.label
+            );
+            summary.as_str()
+        } else {
+            &self.detail
+        };
+        let p = Paragraph::new(body).wrap(Wrap { trim: false });
         let max = p
             .line_count(detail.width)
             .saturating_sub(detail.height as usize);
         f.render_widget(p.scroll((max.min(self.scroll as usize) as u16, 0)), detail);
         f.render_widget(
-            Paragraph::new("↑↓ move   → open   ← fold   PgUp/PgDn detail   End live   Esc back"),
+            Paragraph::new(
+                "↑↓ move   →/Enter open   ← fold   PgUp/PgDn detail   End live   Esc back",
+            ),
             hint,
         );
     }

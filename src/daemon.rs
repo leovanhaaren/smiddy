@@ -366,7 +366,7 @@ pub fn serve(paths: Paths) -> Result<()> {
         .open(paths.data.join("writer.lock"))?;
     writer.try_lock().context("data directory in use")?;
     provider::defaults(&paths)?;
-    let db = Arc::new(Mutex::new(Log::open(&paths)?));
+    let db = Arc::new(Mutex::new(Log::open(&paths.data)?));
     recover(&db)?;
     let paths = Arc::new(paths);
     for stream in UnixListener::bind(paths.socket())?.incoming() {

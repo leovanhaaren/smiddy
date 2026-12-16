@@ -1,12 +1,13 @@
-use super::*;
+use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct Log(pub Connection);
 impl Log {
-    pub fn open(paths: &Paths) -> Result<Self> {
-        let db = Connection::open(paths.data.join("events.db"))?;
+    pub fn open(data: &std::path::Path) -> Result<Self> {
+        let db = Connection::open(data.join("events.db"))?;
         db.execute_batch("
         PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
         CREATE TABLE IF NOT EXISTS sessions(id INTEGER PRIMARY KEY);
@@ -72,7 +73,8 @@ impl Log {
         while let Some(row) = rows.next()? {
             let raw: String = row.get(0)?;
             size += raw.len();
-            if size > MAX as usize / 2 {
+            // Leave room for the envelope under the 1 MiB wire limit.
+            if size > 512 * 1024 {
                 ensure!(!events.is_empty(), "event exceeds page size");
                 break;
             }
