@@ -8,7 +8,7 @@ use std::{cell::Cell, sync::mpsc::RecvTimeoutError, time::Duration};
 fn virtual_deadline_and_final_flush() {
     let now = Cell::new(Duration::ZERO);
     let ms = Duration::from_millis;
-    let mut arrivals = [0, 95, 101, 135].into_iter().peekable();
+    let mut arrivals = [0, 95, 101, 135, 209].into_iter().peekable();
     let mut commits = vec![];
     batch::drain(
         || now.get(),
@@ -31,7 +31,11 @@ fn virtual_deadline_and_final_flush() {
     .unwrap();
     assert_eq!(
         commits,
-        [(ms(100), json!([0, 95])), (ms(135), json!([101, 135]))]
+        [
+            (ms(100), json!([0, 95])),
+            (ms(200), json!([101, 135])),
+            (ms(209), json!([209]))
+        ]
     );
 }
 #[test]

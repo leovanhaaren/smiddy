@@ -17,6 +17,16 @@ fn lock(paths: &Paths, name: &str) -> Result<File> {
         .append(true)
         .open(paths.runtime.join(name))?)
 }
+fn wait_lock(file: &File, action: &str) -> Result<()> {
+    for _ in 0..300 {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(fs::TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    bail!("timed out waiting for daemon to {action}")
+}
 fn connect(paths: &Paths) -> Result<Option<Wire>> {
     match UnixStream::connect(paths.socket()) {
         Ok(socket) => {
@@ -35,7 +45,7 @@ pub fn attach(paths: &Paths) -> Result<Wire> {
         return Ok(w);
     }
     let launcher = lock(paths, "launch.lock")?;
-    launcher.lock()?;
+    wait_lock(&launcher, "start")?;
     if let Some(w) = connect(paths)? {
         return Ok(w);
     }
@@ -61,22 +71,27 @@ pub fn attach(paths: &Paths) -> Result<Wire> {
 pub fn stop(paths: &Paths) -> Result<()> {
     match UnixStream::connect(paths.socket()) {
         Ok(stream) => {
-            Wire::new(stream)?.call("stop", json!({}))?;
+            Wire::new(stream)?
+                .call("stop", json!({}))
+                .context("daemon did not acknowledge stop")?;
         }
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {}
         Err(e) => return Err(e.into()),
     }
-    lock(paths, "daemon.lock")?.lock()?;
-    Ok(())
+    wait_lock(&lock(paths, "daemon.lock")?, "stop")
 }
 
 type Shared = Arc<Mutex<Log>>;
+fn database(db: &Shared) -> Result<std::sync::MutexGuard<'_, Log>> {
+    db.lock()
+        .map_err(|_| anyhow::anyhow!("event writer unavailable; run smiddy daemon restart"))
+}
 fn open(kind: &str) -> bool {
     matches!(kind, "attempt_started" | "chunk_batch")
 }
 
 fn submit(paths: &Paths, db: &Shared, p: &Value) -> Result<i64> {
-    let log = db.lock().unwrap();
+    let log = database(db)?;
     let id = p["request_id"]
         .as_str()
         .filter(|s| !s.is_empty() && s.len() <= 128)
@@ -126,7 +141,7 @@ fn submit(paths: &Paths, db: &Shared, p: &Value) -> Result<i64> {
     Ok(turn)
 }
 fn recover(db: &Shared) -> Result<()> {
-    let log = db.lock().unwrap();
+    let log = database(db)?;
     let (turn, n, kind, _) = log.head()?;
     if !open(&kind) {
         return Ok(());
@@ -140,10 +155,16 @@ fn recover(db: &Shared) -> Result<()> {
     if let Some(id) = intent["blob_id"].as_str() {
         intent = serde_json::from_str(&log.get(id)?)?
     }
-    let cfg: Value = serde_json::from_str(&log.get(intent["config"].as_str().unwrap())?)?;
+    let cfg: Value = serde_json::from_str(
+        &log.get(
+            intent["config"]
+                .as_str()
+                .context("missing config reference")?,
+        )?,
+    )?;
     let tx = log.0.unchecked_transaction()?;
     log.append(turn, n, "attempt_interrupted", json!({}))?;
-    if n <= cfg["retry_cap"].as_i64().unwrap() {
+    if n <= cfg["retry_cap"].as_i64().context("invalid retry cap")? {
         log.append(turn, n + 1, "attempt_started", intent.clone())?;
         tx.commit()?;
         launch(db, turn, n + 1, intent);
@@ -161,12 +182,30 @@ fn recover(db: &Shared) -> Result<()> {
 fn launch(db: &Shared, turn: i64, n: i64, intent: Value) {
     let db = db.clone();
     thread::spawn(move || {
-        if consume(&db, turn, n, intent).is_err() {
-            let _ = db.lock().unwrap().append(
+        if let Err(error) = consume(&db, turn, n, intent)
+            && let Ok(log) = database(&db)
+        {
+            // Never retain raw HTTP errors: URLs, response bodies and headers are untrusted.
+            let cause = if let Some(http) = error.downcast_ref::<reqwest::Error>() {
+                if let Some(status) = http.status() {
+                    format!("provider HTTP {}", status.as_u16())
+                } else if http.is_timeout() {
+                    "provider timeout".into()
+                } else {
+                    "provider connection failed".into()
+                }
+            } else if error.is::<serde_json::Error>() {
+                "invalid JSON".into()
+            } else if error.is::<env::VarError>() {
+                "missing daemon credentials".into()
+            } else {
+                "invalid or incomplete response".into()
+            };
+            let _ = log.append(
                 turn,
                 n,
                 "attempt_failed",
-                json!({"text":"Reply failed; check provider settings and daemon credentials."}),
+                json!({"text":format!("Reply failed: {cause}")}),
             );
         }
     });
@@ -174,10 +213,21 @@ fn launch(db: &Shared, turn: i64, n: i64, intent: Value) {
 
 fn consume(db: &Shared, turn: i64, n: i64, intent: Value) -> Result<()> {
     let request = {
-        let log = db.lock().unwrap();
+        let log = database(db)?;
         Request {
-            config: serde_json::from_str(&log.get(intent["config"].as_str().unwrap())?)?,
-            messages: log.messages(&intent["context"], intent["system"].as_str().unwrap())?,
+            config: serde_json::from_str(
+                &log.get(
+                    intent["config"]
+                        .as_str()
+                        .context("missing config reference")?,
+                )?,
+            )?,
+            messages: log.messages(
+                &intent["context"],
+                intent["system"]
+                    .as_str()
+                    .context("missing prompt reference")?,
+            )?,
         }
     };
     let start = Instant::now();
@@ -207,18 +257,14 @@ fn consume(db: &Shared, turn: i64, n: i64, intent: Value) -> Result<()> {
                     );
                 }
             }
-            db.lock()
-                .unwrap()
-                .append(turn, n, "chunk_batch", json!({"deltas":chunks}))
+            database(db)?.append(turn, n, "chunk_batch", json!({"deltas":chunks}))
         },
     )?;
     worker
         .join()
         .map_err(|_| anyhow::anyhow!("provider stopped"))??;
     ensure!(!text.is_empty(), "empty response");
-    db.lock()
-        .unwrap()
-        .append(turn, n, "attempt_settled", json!({"text":text}))?;
+    database(db)?.append(turn, n, "attempt_settled", json!({"text":text}))?;
     Ok(())
 }
 
@@ -227,18 +273,19 @@ fn handle(paths: &Paths, db: &Shared, r: &Value) -> Result<Value> {
     if r["method"] == "hello" {
         return Ok(json!({"v":1,"pid":std::process::id()}));
     }
+    // Lifecycle methods must survive a version change so explicit restart works.
+    if r["method"] == "stop" {
+        return Ok(json!(true));
+    }
     ensure!(r["v"] == 1, "protocol mismatch; run smiddy daemon restart");
     Ok(match r["method"].as_str().unwrap_or_default() {
         "attach" => {
-            let (turn, attempt, kind, cursor) = db.lock().unwrap().head()?;
+            let (turn, attempt, kind, cursor) = database(db)?.head()?;
             json!({"session":1,"turn":turn,"attempt":attempt,"kind":kind,"cursor":cursor})
         }
-        "events" => db
-            .lock()
-            .unwrap()
-            .next(p["after_seq"].as_i64().context("missing cursor")?)?,
+        "events" => database(db)?.next(p["after_seq"].as_i64().context("missing cursor")?)?,
         "blob" => {
-            let log = db.lock().unwrap();
+            let log = database(db)?;
             let id = p["id"].as_str().context("missing id")?;
             let offset = p["offset"]
                 .as_i64()
@@ -254,7 +301,6 @@ fn handle(paths: &Paths, db: &Shared, r: &Value) -> Result<Value> {
             json!({"part":part,"total":total})
         }
         "submit" => json!({"turn":submit(paths,db,p)?}),
-        "stop" => json!(true),
         _ => bail!("unknown method"),
     })
 }
@@ -268,7 +314,7 @@ fn client(paths: &Paths, db: &Shared, socket: UnixStream) -> Result<()> {
             Err(e) => reply["error"] = json!(e.to_string()),
         }
         wire.send(reply)?;
-        if r["method"] == "stop" && r["v"] == 1 {
+        if r["method"] == "stop" {
             std::process::exit(0)
         }
     }

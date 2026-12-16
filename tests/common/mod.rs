@@ -96,7 +96,10 @@ impl Home {
         assert!(out.status.success());
         String::from_utf8(out.stdout).unwrap()
     }
-    pub fn fixture(&self) -> thread::JoinHandle<()> {
+    pub fn fixture(&self) -> thread::JoinHandle<TcpListener> {
+        self.http_response(false)
+    }
+    pub fn http_response(&self, unauthorized: bool) -> thread::JoinHandle<TcpListener> {
         use std::io::Read;
         self.status();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -133,6 +136,14 @@ impl Home {
             let body: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(body["stream"], true);
             assert_eq!(body["messages"][1]["content"], "hello");
+            if unauthorized {
+                write!(
+                    socket,
+                    "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n{KEY}"
+                )
+                .unwrap();
+                return listener;
+            }
             write!(
                 socket,
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
@@ -147,14 +158,19 @@ impl Home {
             }
             write!(socket, "data: [DONE]\n\n").unwrap();
             listener.set_nonblocking(true).unwrap();
-            assert!(listener.accept().is_err(), "duplicate provider call")
+            assert!(listener.accept().is_err(), "duplicate provider call");
+            listener
         })
     }
 }
 impl Drop for Home {
     fn drop(&mut self) {
         let _ = self.cmd().args(["daemon", "stop"]).output();
-        fs::remove_dir_all(&self.0).unwrap();
+        if let Err(e) = fs::remove_dir_all(&self.0)
+            && !thread::panicking()
+        {
+            panic!("cleanup: {e}")
+        }
     }
 }
 pub fn send(c: &mut BufReader<UnixStream>, method: &str, p: Value) -> Value {

@@ -88,6 +88,7 @@ impl View {
                 }
                 "attempt_settled" | "attempt_failed" => {
                     self.busy = false;
+                    self.error.clear();
                     self.history.push_str(&format!("smiddy: {text}\n"));
                     if e["event"] == "attempt_failed" {
                         self.error = text.into()
@@ -96,7 +97,7 @@ impl View {
                 _ => {}
             }
             self.cursor += 1;
-            self.turn = e["turn"].as_i64().unwrap();
+            self.turn = e["turn"].as_i64().context("missing turn")?;
         }
     }
 }
@@ -107,10 +108,14 @@ struct Client<'a> {
     provider: Option<&'a str>,
     view: View,
 }
+fn disconnected(e: &anyhow::Error) -> bool {
+    e.is::<io::Error>() || e.to_string().starts_with("socket closed")
+}
 impl Client<'_> {
     fn refresh(&mut self) -> Result<bool> {
         match self.view.sync(&mut self.wire) {
             Ok(changed) => Ok(changed),
+            Err(e) if !disconnected(&e) => Err(e),
             Err(_) => {
                 self.wire = daemon::attach(&self.paths)?;
                 self.view.sync(&mut self.wire)?;
@@ -127,9 +132,7 @@ impl Client<'_> {
         );
         let p = json!({"text":self.view.input,"provider":self.provider,"request_id":id});
         let r = self.wire.call("submit", p.clone()).or_else(|e| {
-            if e.downcast_ref::<io::Error>().is_none()
-                && !e.to_string().starts_with("socket closed")
-            {
+            if !disconnected(&e) {
                 return Err(e);
             }
             self.wire = daemon::attach(&self.paths)?;
@@ -157,7 +160,13 @@ impl Client<'_> {
                 {
                     match k.code {
                         KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => break,
-                        KeyCode::Char(c) => self.view.input.push(c),
+                        KeyCode::Char(c)
+                            if !k
+                                .modifiers
+                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                        {
+                            self.view.input.push(c)
+                        }
                         KeyCode::Backspace => {
                             self.view.input.pop();
                         }
@@ -219,6 +228,7 @@ impl Client<'_> {
             let turn = self.send()?;
             loop {
                 if self.refresh()? {
+                    ensure!(self.view.error.is_empty(), "{}", self.view.error);
                     draw(&self.view)?
                 }
                 if self.view.turn >= turn && !self.view.busy {
@@ -226,7 +236,6 @@ impl Client<'_> {
                 }
                 std::thread::sleep(Duration::from_millis(15));
             }
-            ensure!(self.view.error.is_empty(), "{}", self.view.error);
         }
         Ok(())
     }

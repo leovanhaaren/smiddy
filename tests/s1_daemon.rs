@@ -8,7 +8,6 @@ use std::{
 #[test]
 fn eight_clients_one_persistent_owner_and_stale_replacement() {
     let h = Home::new();
-    let listener = || UnixListener::bind(h.socket());
     let barrier = std::sync::Barrier::new(8);
     let pids = thread::scope(|s| {
         (0..8)
@@ -25,14 +24,13 @@ fn eight_clients_one_persistent_owner_and_stale_replacement() {
     });
     let pid = h.status();
     assert_eq!(pids, vec![pid; 8]);
-    assert!(listener().is_err());
     assert_eq!(h.rpc("hello", serde_json::json!({}))["pid"], pid);
     assert!(h.cmd().args(["daemon", "stop"]).status().unwrap().success());
     assert!(h.socket().exists());
     assert_ne!(h.status(), pid);
 }
 #[test]
-fn incompatible_owner_preserved() {
+fn incompatible_owner_preserved_until_explicit_restart() {
     let h = Home::new();
     h.status();
     assert!(h.cmd().args(["daemon", "stop"]).status().unwrap().success());
@@ -54,7 +52,55 @@ fn incompatible_owner_preserved() {
             .unwrap()
             .contains("smiddy daemon restart")
     );
-    let _peer = h.client();
-    listener.set_nonblocking(true).unwrap();
-    listener.accept().unwrap();
+    // A restart is explicit consent to stop the other version.
+    let mut restart = h.cmd().args(["daemon", "restart"]).spawn().unwrap();
+    let (mut stop, _) = listener.accept().unwrap();
+    line.clear();
+    BufReader::new(&stop).read_line(&mut line).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()["method"],
+        "stop"
+    );
+    drop(listener);
+    writeln!(stop, "{}", serde_json::json!({"id":1,"result":true})).unwrap();
+    assert!(restart.wait().unwrap().success());
+    let pid = h.rpc("hello", serde_json::json!({}))["pid"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(h.status() as u64, pid);
+}
+#[test]
+fn current_owner_accepts_future_stop_but_not_future_submissions() {
+    let h = Home::new();
+    let pid = h.status();
+    let mut c = h.client();
+    for method in ["submit", "stop"] {
+        writeln!(
+            c.get_mut(),
+            "{}",
+            serde_json::json!({"v":2,"id":2,"method":method,"params":{}})
+        )
+        .unwrap();
+        let mut line = String::new();
+        c.read_line(&mut line).unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if method == "submit" {
+            assert!(
+                reply["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("protocol mismatch")
+            )
+        } else {
+            assert_eq!(reply["result"], true)
+        }
+    }
+    let file = std::fs::File::open(h.socket().with_file_name("daemon.lock")).unwrap();
+    let start = std::time::Instant::now();
+    while file.try_lock().is_err() {
+        assert!(start.elapsed().as_secs() < 3, "owner did not stop");
+        thread::sleep(std::time::Duration::from_millis(10))
+    }
+    drop(file);
+    assert_ne!(h.status(), pid);
 }

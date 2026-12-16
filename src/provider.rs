@@ -132,6 +132,7 @@ impl Request {
             );
             let response = reqwest::blocking::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
+                // The blocking Response's Read impl applies this per read, not per stream.
                 .timeout(Duration::from_secs(180))
                 .build()?
                 .post(url)

@@ -73,6 +73,19 @@ fn sample(home: &PathBuf, metrics: &mut Value) -> Result<()> {
         .stdout(Stdio::piped());
     let start = Instant::now();
     let mut client = cmd.spawn()?;
+    let result = measure(home, metrics, &mut client, start);
+    if result.is_err() {
+        let _ = client.kill();
+        let _ = client.wait();
+    }
+    result
+}
+fn measure(
+    home: &PathBuf,
+    metrics: &mut Value,
+    client: &mut std::process::Child,
+    start: Instant,
+) -> Result<()> {
     let mut lines = BufReader::new(client.stdout.take().unwrap()).lines();
     let ready = lines.next().context("no daemon")??;
     let ready_ms = start.elapsed().as_secs_f64() * 1000.;
@@ -131,6 +144,23 @@ fn sample(home: &PathBuf, metrics: &mut Value) -> Result<()> {
     Ok(())
 }
 
+fn machine() -> Value {
+    #[cfg(target_os = "linux")]
+    let cpu = fs::read_to_string("/proc/cpuinfo").ok().and_then(|info| {
+        info.lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(k, _)| matches!(k.trim(), "model name" | "Hardware" | "CPU part"))
+            .map(|(_, v)| v.trim().to_owned())
+    });
+    #[cfg(not(target_os = "linux"))]
+    let cpu = Command::new("sysctl")
+        .args(["-n", "machdep.cpu.brand_string"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned());
+    json!({"os":env::consts::OS,"arch":env::consts::ARCH,"cpu":cpu,"available_cores":std::thread::available_parallelism().ok()})
+}
 fn startup() -> Result<()> {
     let mut samples = json!({
         "cold_editable_ms":[],"daemon_ready_ms":[],"warm_attach_ms":[],
@@ -142,10 +172,19 @@ fn startup() -> Result<()> {
         let home = PathBuf::from(format!("/tmp/smiddy-{}-{i}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&home)?;
         let result = sample(&home, &mut samples);
-        ensure!(
-            command(&home)?.args(["daemon", "stop"]).status()?.success(),
-            "stop failed"
-        );
+        let stop = command(&home)?.args(["daemon", "stop"]).status();
+        if !matches!(&stop,Ok(status) if status.success()) {
+            // Do not unlink a running writer's database and lock.
+            let lock = fs::File::open(home.join(".local/state/daemon.lock"))?;
+            lock.try_lock().with_context(|| {
+                format!(
+                    "stop failed; live daemon home retained at {}",
+                    home.display()
+                )
+            })?;
+            fs::remove_dir_all(&home)?;
+            bail!("stop failed: {stop:?}");
+        }
         fs::remove_dir_all(home)?;
         result?;
     }
@@ -160,7 +199,7 @@ fn startup() -> Result<()> {
     let build = format!("{:x}", Sha256::digest(fs::read(env::current_exe()?)?));
     println!(
         "{}",
-        json!({"build_id":build,"machine":format!("{}-{}",env::consts::OS,env::consts::ARCH),"samples":COUNT,"metrics":metrics,"budgets":{}})
+        json!({"build_id":build,"machine":machine(),"samples":COUNT,"metrics":metrics,"budgets":{}})
     );
     Ok(())
 }

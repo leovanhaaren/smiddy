@@ -25,5 +25,11 @@ fn cursor_and_idempotent_resubmit() {
     assert_eq!(h.rpc("submit", p), receipt);
     assert_eq!(h.events(), all);
     assert_eq!(all.iter().filter(|e| e["event"] == "user").count(), 1);
-    fixture.join().unwrap();
+    let listener = fixture.join().unwrap();
+    // Observe the listener through the post-settlement resubmission as well.
+    assert!(h.cmd().args(["daemon", "stop"]).status().unwrap().success());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
