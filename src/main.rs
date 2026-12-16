@@ -1,5 +1,6 @@
 mod batch;
 mod bench;
+mod context;
 mod daemon;
 mod inspector;
 mod log;

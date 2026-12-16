@@ -98,28 +98,16 @@ impl Log {
             .unwrap_or_default())
     }
     pub fn messages(&self, session: i64, context: &Value, system: &str) -> Result<Vec<Value>> {
-        let mut messages = vec![json!({"role":"system","content":self.get(system)?})];
-        for seq in context.as_array().context("invalid context")? {
-            let seq = seq.as_i64().filter(|s| *s > 0).context("invalid seq")?;
-            let e = self
+        crate::context::messages(self.get(system)?, context, |seq| {
+            let mut e = self
                 .page(session, seq - 1, seq)?
                 .pop()
                 .context("missing context event")?;
-            let payload = &e["payload"];
-            let data = match payload["blob_id"].as_str() {
-                Some(id) => serde_json::from_str(&self.get(id)?)?,
-                None => payload.clone(),
-            };
-            messages.push(match e["event"].as_str() {
-                Some("user") => json!({"role":"user","content":data["text"]}),
-                Some("attempt_settled") => json!({"role":"assistant","content":data["text"]}),
-                Some("tool_finished") => {
-                    json!({"role":"tool","tool_call_id":e["call_id"],"content":data["result"]})
-                }
-                _ => bail!("invalid context event"),
-            });
-        }
-        Ok(messages)
+            if let Some(id) = e["payload"]["blob_id"].as_str() {
+                e["payload"] = serde_json::from_str(&self.get(id)?)?;
+            }
+            Ok(e)
+        })
     }
     pub fn context(&self) -> Result<Vec<i64>> {
         Ok(self

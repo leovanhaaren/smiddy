@@ -1,4 +1,5 @@
 use super::*;
+mod inspector;
 use sha2::{Digest, Sha256};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -161,6 +162,27 @@ fn machine() -> Value {
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned());
     json!({"os":env::consts::OS,"arch":env::consts::ARCH,"cpu":cpu,"available_cores":std::thread::available_parallelism().ok()})
 }
+fn isolated(i: usize, run: impl FnOnce(&PathBuf) -> Result<()>) -> Result<()> {
+    let home = PathBuf::from(format!("/tmp/smiddy-{}-{i}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&home)?;
+    let result = run(&home);
+    let stop = command(&home)?.args(["daemon", "stop"]).status();
+    if !matches!(&stop,Ok(status) if status.success()) {
+        // Do not unlink a running writer's database and lock.
+        let lock = fs::File::open(home.join(".local/state/daemon.lock"))?;
+        lock.try_lock().with_context(|| {
+            format!(
+                "stop failed; live daemon home retained at {}",
+                home.display()
+            )
+        })?;
+        fs::remove_dir_all(&home)?;
+        bail!("stop failed: {stop:?}");
+    }
+    fs::remove_dir_all(home)?;
+
+    result
+}
 fn startup() -> Result<()> {
     let mut samples = json!({
         "cold_editable_ms":[],"daemon_ready_ms":[],"warm_attach_ms":[],
@@ -169,24 +191,7 @@ fn startup() -> Result<()> {
     });
     const COUNT: usize = 12;
     for i in 0..COUNT {
-        let home = PathBuf::from(format!("/tmp/smiddy-{}-{i}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&home)?;
-        let result = sample(&home, &mut samples);
-        let stop = command(&home)?.args(["daemon", "stop"]).status();
-        if !matches!(&stop,Ok(status) if status.success()) {
-            // Do not unlink a running writer's database and lock.
-            let lock = fs::File::open(home.join(".local/state/daemon.lock"))?;
-            lock.try_lock().with_context(|| {
-                format!(
-                    "stop failed; live daemon home retained at {}",
-                    home.display()
-                )
-            })?;
-            fs::remove_dir_all(&home)?;
-            bail!("stop failed: {stop:?}");
-        }
-        fs::remove_dir_all(home)?;
-        result?;
+        isolated(i, |home| sample(home, &mut samples))?;
     }
     let mut metrics = json!({});
     for (name, values) in samples.as_object_mut().unwrap() {
@@ -211,9 +216,12 @@ pub fn run(args: &[String]) -> Result<()> {
         .as_slice()
     {
         ["startup", "--provider", "sim", "--json"] => startup(),
+        ["inspector", "--events", counts, "--json"] => inspector::run(counts),
         ["compare", a, b] => compare(a, b),
         _ => {
-            bail!("usage: smiddy bench startup --provider sim --json | bench compare a.json b.json")
+            bail!(
+                "usage: smiddy bench startup --provider sim --json | bench inspector --events 10000,100000 --json | bench compare a.json b.json"
+            )
         }
     }
 }

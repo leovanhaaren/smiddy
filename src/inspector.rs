@@ -93,13 +93,6 @@ impl Inspector {
     }
     fn prev(&self, i: usize) -> Option<usize> {
         let mut prev = i.checked_sub(1)?;
-        while let Some(p) = self.nodes[prev].parent {
-            if !self.nodes[p].expanded {
-                prev = p;
-            } else {
-                break;
-            }
-        }
         // A folded ancestor may hide an expanded subtree.
         let mut ancestor = self.nodes[prev].parent;
         while let Some(p) = ancestor {
