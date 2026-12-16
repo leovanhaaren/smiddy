@@ -65,7 +65,7 @@ fn crash_matrix() {
                 count(&h),
                 usize::from(!matches!(point, "before" | "intent"))
             );
-            if matches!(point, "before" | "intent") {
+            if matches!(point, "before" | "intent" | "during") {
                 assert_eq!(fs::read_to_string(h.0.join("file")).unwrap(), "old");
             }
 

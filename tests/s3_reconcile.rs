@@ -5,6 +5,35 @@ use native::*;
 use serde_json::json;
 
 #[test]
+fn failed_result_commit_pauses_without_losing_the_intent() {
+    let h = common::Home::new();
+    script(&h, calls(&[("bash", json!({"command":"echo x >> ran"}))]));
+    start(&h, None);
+    let db = rusqlite::Connection::open(h.db()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail BEFORE INSERT ON events WHEN new.kind='tool_finished'
+        BEGIN SELECT RAISE(FAIL,'untrusted failure'); END;",
+    )
+    .unwrap();
+    submit(&h);
+    h.wait("agent_paused");
+    let out = h.cmd().output().unwrap();
+    let frame = String::from_utf8_lossy(&out.stdout);
+    assert!(frame.contains("Agent paused") && !frame.contains("untrusted failure"));
+    db.execute_batch("DROP TRIGGER fail").unwrap();
+    restart(&h);
+    let events = done(&h);
+    assert_eq!(std::fs::read_to_string(h.0.join("ran")).unwrap(), "x\n");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["payload"]["result"] == "interrupted: outcome unknown")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn retry_cap_is_visible_and_terminal() {
     let h = common::Home::new();
     for n in 1..=3 {

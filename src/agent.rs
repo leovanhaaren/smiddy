@@ -71,7 +71,9 @@ fn latest(log: &Log, kind: &str) -> Result<Value> {
 }
 pub fn active(log: &Log, kind: &str) -> Result<bool> {
     Ok(match kind {
-        "attempt_started" | "chunk_batch" | "tool_started" | "tool_finished" => true,
+        "agent_paused" | "attempt_started" | "chunk_batch" | "tool_started" | "tool_finished" => {
+            true
+        }
         "attempt_settled" => latest(log, kind)?["calls"].is_array(),
         _ => false,
     })
@@ -79,7 +81,10 @@ pub fn active(log: &Log, kind: &str) -> Result<bool> {
 
 pub fn recover(db: &Shared) -> Result<()> {
     let log = database(db)?;
-    let (turn, n, kind, cursor) = log.head()?;
+    let (turn, n, mut kind, cursor) = log.head()?;
+    if kind == "agent_paused" {
+        kind=log.0.query_row("SELECT kind FROM events WHERE session_id=1 AND kind!='agent_paused' ORDER BY seq DESC LIMIT 1",[],|r|r.get(0))?;
+    }
     if !active(&log, &kind)? {
         return Ok(());
     }
@@ -125,7 +130,10 @@ pub fn launch(db: &Shared, pos: Position, intent: Value, settled: Option<Value>)
         if run(&db, pos, intent, settled).is_err() {
             // Don't close an uncertain intent with an attempt failure. Restart
             // must reconcile the last committed boundary.
-            eprintln!("agent stopped at a durable boundary; run smiddy daemon restart");
+            if let Ok(log) = database(&db)
+                && let Ok(last)=log.0.query_row("SELECT turn,step,attempt FROM events WHERE session_id=1 ORDER BY seq DESC LIMIT 1",[],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))) {
+                let _=log.record(1,last,None,"agent_paused",json!({"text":"Agent paused: could not record progress. Run smiddy daemon restart."}));
+            }
         }
     });
 }
@@ -182,8 +190,20 @@ fn run(
         if tools::stopping() {
             return Ok(());
         }
-        pos = (pos.0, pos.1 + 1, 1);
         let log = database(db)?;
+        let limit = load(&log, &intent["config"])?["max_steps"]
+            .as_i64()
+            .unwrap_or(50);
+        if pos.1 >= limit {
+            return log.record(
+                1,
+                pos,
+                None,
+                "turn_failed",
+                json!({"text":format!("Step limit reached ({limit})")}),
+            );
+        }
+        pos = (pos.0, pos.1 + 1, 1);
         intent["context"] = json!(log.context()?);
         log.record(1, pos, None, "attempt_started", intent.clone())?;
     }
@@ -222,14 +242,15 @@ fn run_tool(db: &Shared, pos: Position, cwd: &Path, call: &Value) -> Result<()> 
     } else {
         None
     };
-    let mut result = if started && !safe {
-        tools::UNKNOWN.to_owned()
+    let (mut result, mut failed) = if started && !safe {
+        (tools::UNKNOWN.to_owned(), true)
     } else {
-        tools::execute(cwd, name, args).unwrap_or_else(|e| format!("error: {e}"))
+        tools::execute(cwd, name, args).unwrap_or_else(|e| (format!("error: {e}"), true))
     };
     tools::boundary("effect");
     if check_secret(&json!(result)).is_err() {
         result = "error: credential in tool output".into();
+        failed = true;
     }
     let attention = started && !safe || name == "bash" && result == tools::UNKNOWN;
     database(db)?.record(
@@ -237,7 +258,7 @@ fn run_tool(db: &Shared, pos: Position, cwd: &Path, call: &Value) -> Result<()> 
         pos,
         Some(id),
         "tool_finished",
-        json!({"name":name,"result":result,"attention":attention}),
+        json!({"name":name,"result":result,"attention":attention,"failed":failed}),
     )?;
     tools::boundary("result");
     Ok(())

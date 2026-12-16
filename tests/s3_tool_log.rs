@@ -64,6 +64,55 @@ fn fragments_intent_and_result() {
     assert_eq!(fs::read_to_string(h.0.join("foo")).unwrap(), "hello");
 }
 #[test]
+fn keep_length_limited_text_but_mark_it() {
+    let h = common::Home::new();
+    script(
+        &h,
+        json!([{"choices":[{"delta":{"content":"partial"},"finish_reason":"length"}]}]),
+    );
+    start(&h, None);
+    submit(&h);
+    let events = h.wait("attempt_settled");
+    assert_eq!(
+        events.last().unwrap()["payload"],
+        json!({"text":"partial","truncated":true})
+    );
+    assert!(Screen::new(&h).frame().contains("partial [truncated]"));
+    assert_eq!(
+        export(&h, replay(&h, 1)).last().unwrap()["payload"],
+        events.last().unwrap()["payload"]
+    );
+}
+
+#[test]
+fn tool_failure_preview_and_step_limit() {
+    let h = common::Home::new();
+    script(
+        &h,
+        calls(&[("bash", json!({"command":"echo first; echo second; exit 1"}))]),
+    );
+    fs::write(
+        h.0.join(".config/config.toml"),
+        "provider='sim'\nmax_steps=1",
+    )
+    .unwrap();
+    start(&h, None);
+    submit(&h);
+    let events = h.wait("turn_failed");
+    assert!(events.iter().all(|e| e["step"] == 1));
+    let mut screen = Screen::new(&h);
+    let frame = screen.frame();
+    assert!(
+        frame.contains("Step limit reached (1)") && frame.contains("tools: bash (error)"),
+        "{frame}"
+    );
+    assert!(screen.key("\x0f").contains("first\n    second"));
+    drop(screen);
+    restart(&h);
+    assert_eq!(events, h.events());
+}
+
+#[test]
 fn reject_entire_invalid_step() {
     for case in [
         "length",

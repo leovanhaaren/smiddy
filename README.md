@@ -4,6 +4,7 @@ Run `smiddy` in the project directory.
 The daemon uses the submitting client's working directory for relative paths and shell commands.
 **Use only with trusted projects and providers.**
 Tools run as you, without confirmation or sandboxing.
+Absolute paths, parent paths and shell commands can reach files outside the project.
 File contents and shell output enter the session log and subsequent model requests.
 Keep credentials out of the workspace, prompts, tool descriptions and shell environment.
 Use a fresh `SMIDDY_HOME` to isolate a session.
@@ -20,7 +21,12 @@ Scripted calls execute real tools. In contrast, `smiddy replay --session 1 --pro
 - Ctrl+O toggles tool details. Ctrl+T opens Inspector; right opens a node and Esc returns.
 - Read and edit expect UTF-8 files up to 1 MiB. Edit needs one exact match.
   Bash returns up to 1 MiB of combined output. Background jobs in its process group end with the call.
+- Set `max_steps` in config.toml to limit model steps per turn (default 50).
+  At the limit smiddy finishes the requested tools but makes no further request.
+- Write and edit replace regular files by rename. Existing permission bits are copied, not ownership, extended attributes or hard links.
+  A crash may leave a temporary sibling named `.smiddy-*`.
 - Restart retries interrupted model requests (default `retry_cap = 2`) and can repeat reads.
   An unfinished write, edit or bash reports `interrupted: outcome unknown` instead of replaying.
+  Calls in the batch that never started may still run after restart.
   Inspect the actual files and processes before requesting another change.
   `smiddy daemon stop` interrupts running bash groups; a hard crash can leave descendants alive.

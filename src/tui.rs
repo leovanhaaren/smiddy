@@ -18,6 +18,7 @@ struct View {
     expanded: bool,
     details: Vec<(usize, String)>,
     running: bool,
+    step_failed: bool,
     partial: String,
     input: String,
     error: String,
@@ -131,30 +132,60 @@ impl View {
                     }
                     "tool_started" | "tool_finished" => {
                         let line = if e["event"] == "tool_started" {
-                            format!("  {} {}\n", p["name"].as_str().unwrap_or("?"), p["args"])
+                            let args = p["args"].to_string();
+                            let short = args.chars().take(240).collect::<String>();
+                            let suffix = if args.len() > short.len() { "…" } else { "" };
+                            format!("  {} {short}{suffix}\n", p["name"].as_str().unwrap_or("?"))
+                        } else if p["attention"] == true {
+                            self.history
+                                .push_str("attention: interrupted: outcome unknown\n");
+                            String::new()
                         } else {
-                            if p["attention"] == true {
-                                self.history
-                                    .push_str("attention: interrupted: outcome unknown\n");
+                            if p["failed"] == true && !self.step_failed {
+                                self.step_failed = true;
+                                let at = self.history.len();
+                                self.history.pop();
+                                self.history.push_str(" (error)\n");
+                                for (offset, _) in self
+                                    .details
+                                    .iter_mut()
+                                    .rev()
+                                    .take_while(|(offset, _)| *offset == at)
+                                {
+                                    *offset = self.history.len();
+                                }
                             }
                             let preview = p["result"]
                                 .as_str()
                                 .unwrap_or_default()
-                                .escape_debug()
+                                .chars()
                                 .take(240)
+                                .map(|c| {
+                                    if c.is_control() && c != '\n' {
+                                        '�'
+                                    } else {
+                                        c
+                                    }
+                                })
                                 .collect::<String>();
-                            format!("    {preview}\n")
+                            format!("    {}\n", preview.trim_end().replace('\n', "\n    "))
                         };
                         self.details.push((self.history.len(), line));
                     }
-                    "attempt_settled" | "attempt_failed" => {
+                    "attempt_settled" | "attempt_failed" | "turn_failed" | "agent_paused" => {
                         self.error.clear();
                         self.running = p["calls"].is_array();
                         self.busy = self.running;
                         if !text.is_empty() {
-                            self.history.push_str(&format!("smiddy: {text}\n"));
+                            let suffix = if p["truncated"] == true {
+                                " [truncated]"
+                            } else {
+                                ""
+                            };
+                            self.history.push_str(&format!("smiddy: {text}{suffix}\n"));
                         }
                         if let Some(calls) = p["calls"].as_array() {
+                            self.step_failed = false;
                             let names = calls
                                 .iter()
                                 .filter_map(|c| c["name"].as_str())
@@ -162,7 +193,7 @@ impl View {
                                 .join(", ");
                             self.history.push_str(&format!("tools: {names}\n"));
                         }
-                        if e["event"] == "attempt_failed" {
+                        if e["event"] != "attempt_settled" {
                             self.error = text.into()
                         }
                     }

@@ -73,6 +73,10 @@ fn read_text(file: fs::File) -> Result<String> {
 pub const UNKNOWN: &str = "interrupted: outcome unknown";
 
 // Opt-in fault injection for the daemon integration tests.
+#[cfg(not(debug_assertions))]
+pub fn boundary(_: &str) {}
+
+#[cfg(debug_assertions)]
 pub fn boundary(point: &str) {
     if env::var("SMIDDY_TEST_STOP").as_deref() == Ok(point) {
         unsafe {
@@ -82,6 +86,7 @@ pub fn boundary(point: &str) {
 }
 
 fn executing() -> Result<()> {
+    #[cfg(debug_assertions)]
     if let Some(path) = env::var_os("SMIDDY_TEST_COUNTER") {
         fs::OpenOptions::new()
             .create(true)
@@ -93,7 +98,41 @@ fn executing() -> Result<()> {
     Ok(())
 }
 
-pub fn execute(cwd: &Path, name: &str, args: &Value) -> Result<String> {
+fn replace(path: &Path, content: &str) -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mode = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(meta.is_file(), "expected regular file");
+            Some(meta.permissions().mode() & 0o777)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let tmp = path.with_file_name(format!(".smiddy-{}-{nonce}", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let result = (|| -> Result<()> {
+        executing()?;
+        file.write_all(content.as_bytes())?;
+        if let Some(mode) = mode {
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+pub fn execute(cwd: &Path, name: &str, args: &Value) -> Result<(String, bool)> {
     let arg = |k: &str| args[k].as_str().expect("validated argument");
     if name == "bash" {
         return bash(cwd, arg("command"));
@@ -102,7 +141,7 @@ pub fn execute(cwd: &Path, name: &str, args: &Value) -> Result<String> {
     if name == "read" {
         let file = fs::File::open(path)?;
         executing()?;
-        return read_text(file);
+        return Ok((read_text(file)?, false));
     }
     let content = if name == "edit" {
         let before = read_text(fs::File::open(&path)?)?;
@@ -113,10 +152,8 @@ pub fn execute(cwd: &Path, name: &str, args: &Value) -> Result<String> {
     } else {
         arg("content").to_owned()
     };
-    let mut file = fs::File::create(path)?;
-    executing()?;
-    file.write_all(content.as_bytes())?;
-    Ok(format!("wrote {} bytes", content.len()))
+    replace(&path, &content)?;
+    Ok((format!("wrote {} bytes", content.len()), false))
 }
 
 // Stop waits for the worker to commit the interruption, not just for kill(2).
@@ -153,7 +190,7 @@ pub fn stop() {
     }
 }
 
-fn bash(cwd: &Path, command: &str) -> Result<String> {
+fn bash(cwd: &Path, command: &str) -> Result<(String, bool)> {
     let (mut output, writer) = UnixStream::pair()?;
     output.set_nonblocking(true)?;
     let mut child = Command::new("/bin/bash")
@@ -201,7 +238,7 @@ fn bash(cwd: &Path, command: &str) -> Result<String> {
     }
     child.wait()?;
     let Some(status) = result? else {
-        return Ok(UNKNOWN.into());
+        return Ok((UNKNOWN.into(), true));
     };
     while drain()? {}
     let suffix = if bytes.len() > MAX_OUTPUT {
@@ -210,8 +247,8 @@ fn bash(cwd: &Path, command: &str) -> Result<String> {
     } else {
         ""
     };
-    Ok(format!(
-        "{status}\n{}{suffix}",
-        String::from_utf8_lossy(&bytes)
+    Ok((
+        format!("{status}\n{}{suffix}", String::from_utf8_lossy(&bytes)),
+        !status.success(),
     ))
 }

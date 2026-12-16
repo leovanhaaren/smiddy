@@ -19,7 +19,7 @@ pub fn defaults(paths: &Paths) -> Result<()> {
     for (name, data) in [
         (
             "config.toml",
-            "provider = \"explabs\"\nretry_cap = 2\nsim_speed = 1\n",
+            "provider = \"explabs\"\nretry_cap = 2\nmax_steps = 50\nsim_speed = 1\n",
         ),
         (
             "providers.toml",
@@ -53,6 +53,8 @@ pub fn settings(paths: &Paths, override_name: Option<&str>) -> Result<(Value, St
     };
     let mut config =
         json!({"name":name,"retry_cap":int("retry_cap",2)?,"sim_speed":int("sim_speed",1)?});
+    config["max_steps"] = json!(int("max_steps", 50)?);
+    ensure!(config["max_steps"] != 0, "max_steps must be positive");
     ensure!(config["sim_speed"] != 0, "sim_speed must be positive");
     if name == "explabs" {
         let p = providers.get(name).context("missing explabs settings")?;
@@ -152,9 +154,16 @@ impl Response {
         let mut message = json!({"text":self.text});
         if self.calls.is_empty() {
             ensure!(
-                !self.text.is_empty() && self.finish_reason.as_deref().is_none_or(|s| s == "stop"),
+                !self.text.is_empty()
+                    && matches!(
+                        self.finish_reason.as_deref(),
+                        None | Some("stop" | "length")
+                    ),
                 "incomplete response"
             );
+            if self.finish_reason.as_deref() == Some("length") {
+                message["truncated"] = json!(true);
+            }
         } else {
             ensure!(
                 self.finish_reason.as_deref() == Some("tool_calls"),
@@ -253,6 +262,11 @@ impl Request {
                     .unwrap()
                     .trim_end_matches('/')
             );
+            let mut body =
+                json!({"model":self.config["model"],"messages":self.messages,"stream":true});
+            if !self.tools.is_empty() {
+                body["tools"] = Value::Array(self.tools);
+            }
             let response = reqwest::blocking::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 // The blocking Response's Read impl applies this per read, not per stream.
@@ -260,7 +274,7 @@ impl Request {
                 .build()?
                 .post(url)
                 .bearer_auth(key)
-                .json(&json!({"model":self.config["model"],"messages":self.messages,"tools":self.tools,"stream":true}))
+                .json(&body)
                 .send()?
                 .error_for_status()?;
             let mut data = String::new();
