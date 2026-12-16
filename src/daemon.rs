@@ -17,8 +17,9 @@ fn lock(paths: &Paths, name: &str) -> Result<File> {
         .append(true)
         .open(paths.runtime.join(name))?)
 }
-fn wait_lock(file: &File, action: &str) -> Result<()> {
-    for _ in 0..300 {
+fn wait_lock(file: &File, action: &str, limit: Duration) -> Result<()> {
+    let start = Instant::now();
+    while start.elapsed() < limit {
         match file.try_lock() {
             Ok(()) => return Ok(()),
             Err(fs::TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(10)),
@@ -40,14 +41,45 @@ fn connect(paths: &Paths) -> Result<Option<Wire>> {
         Err(e) => Err(e.into()),
     }
 }
+fn lifecycle(paths: &Paths) -> Result<File> {
+    let file = lock(paths, "launch.lock")?;
+    wait_lock(&file, "finish startup or shutdown", Duration::from_secs(20))?;
+    Ok(file)
+}
 pub fn attach(paths: &Paths) -> Result<Wire> {
     if let Some(w) = connect(paths)? {
         return Ok(w);
     }
-    let launcher = lock(paths, "launch.lock")?;
-    wait_lock(&launcher, "start")?;
+    let _guard = lifecycle(paths)?;
+    start(paths)
+}
+pub fn reconnect(paths: &Paths) -> Result<Wire> {
+    // Only a crash leaves a stale socket. A restart holds this lock through
+    // replacement, so a missing socket here means an intentional shutdown.
+    let _guard = lifecycle(paths)?;
+    ensure!(paths.socket().try_exists()?, "daemon stopped");
+    start(paths)
+}
+fn start(paths: &Paths) -> Result<Wire> {
     if let Some(w) = connect(paths)? {
         return Ok(w);
+    }
+    // A caller can pass open pipes (notably during concurrent spawns on macOS).
+    // If the daemon inherits a write end the caller never observes EOF.
+    for entry in fs::read_dir("/dev/fd")? {
+        let Ok(fd) = entry?.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        if fd > 2 {
+            // No pointer arguments; mark close-on-exec rather than closing a
+            // descriptor still owned by the client. A concurrent close is OK.
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EBADF) {
+                    return Err(error.into());
+                }
+            }
+        }
     }
     let mut child = Command::new(env::current_exe()?)
         .arg("daemon")
@@ -56,19 +88,21 @@ pub fn attach(paths: &Paths) -> Result<Wire> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
+    let reaper = thread::spawn(move || child.wait());
     for _ in 0..500 {
         if let Some(w) = connect(paths)? {
             return Ok(w);
         }
         ensure!(
-            child.try_wait()?.is_none(),
+            !reaper.is_finished(),
             "could not start daemon; run smiddy daemon for details"
         );
         thread::sleep(Duration::from_millis(10));
     }
     bail!("daemon startup timed out")
 }
-pub fn stop(paths: &Paths) -> Result<()> {
+pub fn stop(paths: &Paths, restart: bool) -> Result<()> {
+    let _guard = lifecycle(paths)?;
     match UnixStream::connect(paths.socket()) {
         Ok(stream) => {
             Wire::new(stream)?
@@ -78,7 +112,11 @@ pub fn stop(paths: &Paths) -> Result<()> {
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {}
         Err(e) => return Err(e.into()),
     }
-    wait_lock(&lock(paths, "daemon.lock")?, "stop")
+    wait_lock(&lock(paths, "daemon.lock")?, "stop", Duration::from_secs(3))?;
+    if restart {
+        start(paths)?;
+    }
+    Ok(())
 }
 
 type Shared = Arc<Mutex<Log>>;
@@ -275,6 +313,7 @@ fn handle(paths: &Paths, db: &Shared, r: &Value) -> Result<Value> {
     }
     // Lifecycle methods must survive a version change so explicit restart works.
     if r["method"] == "stop" {
+        fs::remove_file(paths.socket())?;
         return Ok(json!(true));
     }
     ensure!(r["v"] == 1, "protocol mismatch; run smiddy daemon restart");
@@ -313,10 +352,11 @@ fn client(paths: &Paths, db: &Shared, socket: UnixStream) -> Result<()> {
             Ok(v) => reply["result"] = v,
             Err(e) => reply["error"] = json!(e.to_string()),
         }
-        wire.send(reply)?;
-        if r["method"] == "stop" {
+        if r["method"] == "stop" && reply["result"] == true {
+            let _ = wire.send(reply);
             std::process::exit(0)
         }
+        wire.send(reply)?;
     }
 }
 pub fn serve(paths: Paths) -> Result<()> {

@@ -108,12 +108,8 @@ fn main() -> Result<()> {
         .as_slice()
     {
         ["daemon"] => daemon::serve(paths),
-        ["daemon", "stop"] => daemon::stop(&paths),
-        ["daemon", "restart"] => {
-            daemon::stop(&paths)?;
-            daemon::attach(&paths)?;
-            Ok(())
-        }
+        ["daemon", "stop"] => daemon::stop(&paths, false),
+        ["daemon", "restart"] => daemon::stop(&paths, true),
         ["status"] => {
             println!("{}", daemon::attach(&paths)?.call("hello", json!({}))?);
             Ok(())

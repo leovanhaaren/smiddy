@@ -117,7 +117,7 @@ impl Client<'_> {
             Ok(changed) => Ok(changed),
             Err(e) if !disconnected(&e) => Err(e),
             Err(_) => {
-                self.wire = daemon::attach(&self.paths)?;
+                self.wire = daemon::reconnect(&self.paths)?;
                 self.view.sync(&mut self.wire)?;
                 Ok(true)
             }
@@ -135,7 +135,7 @@ impl Client<'_> {
             if !disconnected(&e) {
                 return Err(e);
             }
-            self.wire = daemon::attach(&self.paths)?;
+            self.wire = daemon::reconnect(&self.paths)?;
             self.wire.call("submit", p)
         })?;
         self.view.input.clear();
