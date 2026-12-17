@@ -109,6 +109,9 @@ impl View {
                 let p = &e["payload"];
                 let text = p["text"].as_str().unwrap_or_default();
                 match e["event"].as_str().unwrap_or_default() {
+                    "upgrade_rejected" => self
+                        .history
+                        .push_str(&format!("Upgrade rejected: {text}\n")),
                     "plugin_disabled" => {
                         self.history.push_str(&format!("plugin_disabled: {text}\n"))
                     }

@@ -18,7 +18,10 @@ Restart with `smiddy daemon restart` after environment changes.
 
 To switch daemon builds, run `cargo build --release` then `smiddy daemon upgrade target/release/smiddy`.
 Use only trusted binaries: `--self-test` uses fresh data but is not a sandbox.
-A schema mismatch rejects the update before drain. Running turns get 10 seconds to finish or the old daemon stays up.
+A schema mismatch rejects the update before drain.
+The daemon waits up to 10 seconds for a safe boundary, enough for short tool calls or streams without waiting indefinitely.
+It resumes between tools or steps on the new build. Claude Code must finish; on timeout the old daemon continues.
+The local reconnect target is 5 seconds after handoff, matching the daemon startup timeout.
 Inside a bash tool, `scheduled` means verification starts after the tool result commits.
 Check `smiddy status` for the running PID and version and `smiddy log --session 0 --json` for restart and rejection events.
 Automatic starts use the selected copy in the data directory, not a replacement of your installed CLI.

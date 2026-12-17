@@ -86,7 +86,13 @@ fn start(paths: &Paths) -> Result<Wire> {
             }
         }
     }
-    let mut child = Command::new(upgrade::selected(paths)?)
+    let program = upgrade::selected(paths)?;
+    let hint = if program == env::current_exe()? {
+        "run smiddy daemon for details"
+    } else {
+        "run smiddy daemon rollback"
+    };
+    let mut child = Command::new(program)
         .arg("daemon")
         .env_remove("SMIDDY_TEST_BUILD_ID")
         .env_remove("SMIDDY_TOOL")
@@ -94,19 +100,29 @@ fn start(paths: &Paths) -> Result<Wire> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()?;
-    let reaper = thread::spawn(move || child.wait());
-    for _ in 0..500 {
+        .spawn()
+        .with_context(|| format!("could not launch daemon; {hint}"))?;
+    let started = Instant::now();
+    loop {
         if let Some(w) = connect(paths)? {
+            thread::spawn(move || child.wait());
             return Ok(w);
         }
         ensure!(
-            !reaper.is_finished(),
-            "could not start daemon; run smiddy daemon for details"
+            child.try_wait()?.is_none(),
+            "could not start daemon; {hint}"
         );
+        if started.elapsed() >= Duration::from_secs(5) {
+            // A hung candidate can already own daemon.lock. Kill its process
+            // group before releasing launch.lock so rollback can take over.
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            child.wait()?;
+            bail!("daemon startup timed out; {hint}");
+        }
         thread::sleep(Duration::from_millis(10));
     }
-    bail!("daemon startup timed out")
 }
 pub fn stop(paths: &Paths, restart: bool) -> Result<()> {
     let _guard = lifecycle(paths)?;

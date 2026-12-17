@@ -120,7 +120,7 @@ impl Log {
             .0
             .query_row(
                 "SELECT turn,attempt,kind,(SELECT max(seq) FROM events WHERE session_id=?1)
-                 FROM events WHERE session_id=?1 AND kind NOT GLOB 'plugin_*' ORDER BY seq DESC LIMIT 1",
+                 FROM events WHERE session_id=?1 AND kind!='upgrade_rejected' AND kind NOT GLOB 'plugin_*' ORDER BY seq DESC LIMIT 1",
                 [session],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )

@@ -65,6 +65,7 @@ impl Log {
                         );
                     }
                     "request_preparing"
+                    | "upgrade_rejected"
                     | "plugin_disabled"
                     | "plugin_dropped"
                     | "plugin_record"

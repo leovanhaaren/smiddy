@@ -98,7 +98,7 @@ impl Log {
         let mut stmt=self.0.prepare_cached("SELECT s.id,l.id IS NOT NULL,(SELECT max(seq) FROM events WHERE session_id=s.id),e.turn,e.kind,o.turn,o.status,o.summary,a.turn,a.status,a.ts,
             substr(json_extract(first.payload,'$.text'),1,80)
             FROM sessions s LEFT JOIN live_sessions l ON l.id=s.id
-            LEFT JOIN events e ON e.session_id=s.id AND e.seq=(SELECT max(seq) FROM events WHERE session_id=s.id AND kind NOT GLOB 'plugin_*')
+            LEFT JOIN events e ON e.session_id=s.id AND e.seq=(SELECT max(seq) FROM events WHERE session_id=s.id AND kind!='upgrade_rejected' AND kind NOT GLOB 'plugin_*')
             LEFT JOIN events first ON first.session_id=s.id AND first.seq=(SELECT min(seq) FROM events WHERE session_id=s.id AND kind='user')
             LEFT JOIN outcomes o ON o.session=s.id AND o.turn=(SELECT max(turn) FROM outcomes WHERE session=s.id)
             LEFT JOIN outcomes a ON a.session=l.id AND a.turn=(SELECT x.turn FROM outcomes x

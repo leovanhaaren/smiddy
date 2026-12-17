@@ -55,6 +55,28 @@ pub fn journal(h: &Home) -> Vec<Value> {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect()
 }
+pub fn slow_follow_up(h: &Home, first: Value) {
+    fs::write(
+        h.0.join(".config/sim.json"),
+        json!([first,[{"at_ms":10500,"choices":[{"delta":{"content":"done"}}]}]]).to_string(),
+    )
+    .unwrap();
+}
+pub fn completed(h: &Home) -> Vec<Value> {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    loop {
+        let events = h.events();
+        if events
+            .last()
+            .is_some_and(|e| e["event"] == "attempt_settled" && e["payload"]["text"] == "done")
+        {
+            return events;
+        }
+        assert!(start.elapsed() < Duration::from_secs(16), "{events:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
 pub fn submit_text(h: &Home, id: &str) {
     h.rpc(
         "submit",

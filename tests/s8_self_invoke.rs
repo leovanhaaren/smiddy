@@ -26,8 +26,8 @@ exec '{}' "$@""#,
         BIN,
         candidate.display()
     );
-    script(&h, calls(&[("bash", json!({"command":cmd}))]));
     let old = start(&h, None);
+    slow_follow_up(&h, calls(&[("bash", json!({"command":cmd}))]));
     submit(&h);
     // Do not use status here: auto-start could hide a missing handoff.
     until(|| {
@@ -45,7 +45,7 @@ exec '{}' "$@""#,
             && BufReader::new(s).read_line(&mut line).is_ok()
             && serde_json::from_str::<Value>(&line).is_ok_and(|r| r["result"]["version"] == "B")
     });
-    let events = done(&h);
+    let events = completed(&h);
     let result = events
         .iter()
         .find(|e| e["event"] == "tool_finished")
@@ -64,4 +64,48 @@ exec '{}' "$@""#,
     assert_eq!(log[0]["event"], "daemon_restart");
     assert_eq!(log[0]["payload"]["pid"], old);
     assert!(result["ts"].as_i64() < log[0]["ts"].as_i64());
+    let step = events
+        .iter()
+        .find(|e| e["event"] == "attempt_started" && e["step"] == 2)
+        .unwrap();
+    assert!(step["ts"].as_i64() > log[0]["ts"].as_i64());
+    assert_eq!(count(&h), 1);
+}
+
+#[test]
+fn rejected_upgrade_reaches_assistant() {
+    let h = Home::new();
+    let candidate = script_file(&h, "echo private-diagnostic >&2; exit 1");
+    let cmd = format!("'{}' daemon upgrade '{}'", BIN, candidate.display());
+    script(&h, calls(&[("bash", json!({"command":cmd}))]));
+    let pid = start(&h, None);
+    let output = h.prompt("sim");
+    let events = done(&h);
+    assert_eq!(pid, h.status());
+    assert!(
+        output.contains("Upgrade rejected: candidate self-test failed"),
+        "{output}"
+    );
+    assert!(!output.contains("private-diagnostic"));
+    let rejection = events
+        .iter()
+        .find(|e| e["event"] == "upgrade_rejected")
+        .unwrap();
+    assert_eq!(
+        rejection["payload"]["text"],
+        journal(&h)[0]["payload"]["text"]
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["event"] == "attempt_started")
+            .count(),
+        2
+    );
+    success(
+        h.cmd()
+            .args(["replay", "--session", "1", "--provider", "sim"])
+            .output()
+            .unwrap(),
+    );
 }

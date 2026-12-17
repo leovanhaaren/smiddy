@@ -39,3 +39,29 @@ exit 42"#,
     assert_eq!(&more[..events.len()], events);
     assert_eq!(more.last().unwrap()["turn"], 2);
 }
+
+#[test]
+fn hung_start_is_reaped_before_rollback() {
+    let h = Home::new();
+    h.status();
+    let bad = script_file(
+        &h,
+        &format!(
+            r#"if [ "$1" = --self-test ]; then exec '{}' --self-test; fi
+echo $$ > '{}/hung'
+exec /bin/sleep 60"#,
+            BIN,
+            h.0.display()
+        ),
+    );
+    failed(upgrade(&h, &bad).output().unwrap(), "rollback");
+    let pid = fs::read_to_string(h.0.join("hung"))
+        .unwrap()
+        .trim()
+        .parse::<i32>()
+        .unwrap();
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    success(h.cmd().args(["daemon", "rollback"]).output().unwrap());
+    submit_text(&h, "after");
+    h.wait("attempt_settled");
+}

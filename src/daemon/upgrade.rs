@@ -10,7 +10,8 @@ use std::{
 // Bump with any incompatible change to the event store or recovery vocabulary.
 pub const SCHEMA: u32 = 1;
 pub fn version() -> String {
-    if env::var_os("SMIDDY_HOME").is_some()
+    if cfg!(debug_assertions)
+        && env::var_os("SMIDDY_HOME").is_some()
         && let Ok(id) = env::var("SMIDDY_TEST_BUILD_ID")
     {
         return id;
@@ -37,6 +38,9 @@ pub fn self_test(paths: &Paths) -> Result<()> {
 }
 
 fn verify(candidate: &Path, home: &Path) -> Result<()> {
+    if home.try_exists()? {
+        fs::remove_dir_all(home)?;
+    }
     fs::DirBuilder::new().mode(0o700).create(home)?;
     let result = probe(candidate, home);
     fs::remove_dir_all(home)?;
@@ -95,7 +99,11 @@ pub fn pin() -> Result<()> {
 type Slots = [u8; 2];
 fn slots(paths: &Paths) -> Result<Option<Slots>> {
     match fs::read(paths.data.join("daemon.slots")) {
-        Ok(data) => Ok(Some(serde_json::from_slice(&data)?)),
+        Ok(data) => {
+            let [a, b]: Slots = serde_json::from_slice(&data)?;
+            ensure!(a < 3 && b < 3 && a != b, "invalid daemon slots");
+            Ok(Some([a, b]))
+        }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -104,15 +112,26 @@ fn image(paths: &Paths, n: u8) -> PathBuf {
     paths.data.join(format!("smiddy-{n}"))
 }
 pub(super) fn selected(paths: &Paths) -> Result<PathBuf> {
-    match slots(paths)? {
-        Some([current, _]) => Ok(image(paths, current)),
-        None => Ok(env::current_exe()?),
+    match slots(paths) {
+        Ok(Some([current, _])) => Ok(image(paths, current)),
+        Ok(None) => Ok(env::current_exe()?),
+        Err(_) => {
+            eprintln!("Unreadable daemon slots; starting the installed build");
+            Ok(env::current_exe()?)
+        }
     }
 }
 fn publish(paths: &Paths, next: Slots) -> Result<()> {
     let tmp = paths.data.join("daemon.slots.new");
-    fs::write(&tmp, serde_json::to_vec(&next)?)?;
+    let dir = File::open(&paths.data)?;
+    let mut file = File::create(&tmp)?;
+    file.write_all(&serde_json::to_vec(&next)?)?;
+    file.sync_all()?;
     fs::rename(tmp, paths.data.join("daemon.slots"))?;
+    // Already published: a durability warning must not be reported as rejection.
+    if dir.sync_all().is_err() {
+        eprintln!("Could not sync daemon selection directory");
+    }
     Ok(())
 }
 fn copy(mut source: &File, path: &Path) -> Result<()> {
@@ -160,7 +179,7 @@ fn stage(paths: &Paths, candidate: Option<&Path>) -> Result<Slots> {
 }
 
 // Admission covers the submit-to-spawn gap. Each worker then owns a second
-// ticket through settlement (including preparation, Claude and tool results).
+// ticket, relinquished only at a recoverable boundary or on completion.
 struct Drain {
     closed: bool,
     active: usize,
@@ -170,7 +189,20 @@ static DRAIN: Mutex<Drain> = Mutex::new(Drain {
     active: 0,
 });
 static IDLE: Condvar = Condvar::new();
-pub struct Ticket;
+pub struct Ticket(());
+impl Ticket {
+    // No writer lock here. On success B resumes from the committed boundary;
+    // on rejection the same worker continues, without replay or new attempts.
+    pub fn boundary(&self) {
+        let mut state = DRAIN.lock().unwrap();
+        if state.closed {
+            state.active -= 1;
+            IDLE.notify_all();
+            state = IDLE.wait_while(state, |s| s.closed).unwrap();
+            state.active += 1;
+        }
+    }
+}
 impl Drop for Ticket {
     fn drop(&mut self) {
         DRAIN.lock().unwrap().active -= 1;
@@ -179,21 +211,24 @@ impl Drop for Ticket {
 }
 pub fn job() -> Ticket {
     DRAIN.lock().unwrap().active += 1;
-    Ticket
+    Ticket(())
 }
 pub(super) fn admit() -> Result<Ticket> {
     let mut drain = DRAIN.lock().unwrap();
     ensure!(!drain.closed, "daemon upgrading; retry shortly");
     drain.active += 1;
-    Ok(Ticket)
+    Ok(Ticket(()))
 }
-fn drain() -> Result<()> {
+fn drain(scheduled: bool) -> Result<()> {
+    // A scheduled replacement runs synchronously on the worker whose bash
+    // result just committed. It is already at a boundary and cannot advance.
+    let remaining = usize::from(scheduled);
     let mut state = DRAIN.lock().unwrap();
     state.closed = true;
     let (state, _) = IDLE
-        .wait_timeout_while(state, Duration::from_secs(10), |s| s.active != 0)
+        .wait_timeout_while(state, Duration::from_secs(10), |s| s.active != remaining)
         .unwrap();
-    ensure!(state.active == 0, "upgrade drain timed out");
+    ensure!(state.active == remaining, "upgrade drain timed out");
     Ok(())
 }
 
@@ -213,20 +248,38 @@ impl Shell {
         SHELLS.lock().unwrap().remove(&self.0).flatten()
     }
 }
-pub fn committed(db: Shared, candidate: PathBuf) {
-    thread::spawn(move || {
-        if let Ok(paths) = Paths::new() {
-            let _ = replace(&paths, &db, Some(&candidate), None);
-        }
-    });
+pub fn committed(db: &Shared, session: i64, candidate: PathBuf) -> Result<()> {
+    if let Err(error) = Paths::new().and_then(|paths| replace(&paths, db, Some(&candidate), None)) {
+        plugins::diagnostic(
+            db,
+            session,
+            "upgrade_rejected",
+            json!({"text":reason(&error)}),
+        )?;
+    }
+    Ok(())
 }
-fn journal(db: &Shared, kind: &str) -> Result<()> {
+fn reason(error: &anyhow::Error) -> &'static str {
+    // No raw filesystem errors or untrusted candidate output in the log.
+    match error.to_string().as_str() {
+        "upgrade drain timed out" => "upgrade drain timed out",
+        "incompatible schema version" => "incompatible schema version",
+        "candidate self-test failed" => "candidate self-test failed",
+        "candidate self-test timed out" => "candidate self-test timed out",
+        "cannot open candidate" | "expected an executable file" => "invalid candidate",
+        "daemon busy" => "daemon busy",
+        "no previous daemon" => "no previous daemon",
+        "could not launch replacement" => "could not launch replacement",
+        _ => "candidate verification or staging failed",
+    }
+}
+fn journal(db: &Shared, kind: &str, text: &str) -> Result<()> {
     database(db)?.record(
         0,
         (0, 0, 0),
         None,
         kind,
-        json!({"pid":std::process::id(),"version":version()}),
+        json!({"pid":std::process::id(),"version":version(),"text":text}),
     )
 }
 fn replace(
@@ -235,10 +288,14 @@ fn replace(
     candidate: Option<&Path>,
     reply: Option<(&mut Wire, &Value)>,
 ) -> Result<()> {
-    let guard = lifecycle(paths)?;
+    let guard = lock(paths, "launch.lock")?;
+    if guard.try_lock().is_err() {
+        let _ = journal(db, "upgrade_rejected", "daemon busy");
+        bail!("daemon busy")
+    }
     let result = (|| -> Result<()> {
         let next = stage(paths, candidate)?;
-        drain()?;
+        drain(reply.is_none())?;
         let (id, output) = match reply {
             Some((wire, id)) => (
                 id.to_string(),
@@ -248,7 +305,7 @@ fn replace(
         };
         let inherited = guard.try_clone()?;
         let previous = slots(paths)?;
-        journal(db, "daemon_restart")?;
+        journal(db, "daemon_restart", "")?;
         publish(paths, next)?;
         // Transfer launch.lock as stdin and the requesting socket as stdout.
         // The helper survives a lost client and starts with the daemon's env.
@@ -274,7 +331,10 @@ fn replace(
         std::process::exit(0)
     })();
     DRAIN.lock().unwrap().closed = false;
-    journal(db, "upgrade_rejected")?;
+    IDLE.notify_all();
+    if let Err(error) = &result {
+        let _ = journal(db, "upgrade_rejected", reason(error));
+    }
     result
 }
 
@@ -323,12 +383,10 @@ pub fn activate(paths: &Paths, id: &str) -> Result<()> {
     );
     guard.try_lock()?;
     let mut reply = json!({"id":serde_json::from_str::<Value>(id)?});
-    let stopped = wait_lock(
-        &lock(paths, "daemon.lock")?,
-        "finish handoff",
-        Duration::from_secs(5),
-    );
-    let result = stopped.and_then(|_| launch(paths));
+    // The selection is committed. Never give up halfway through shutdown
+    // and leave a client guessing whether the candidate will start.
+    lock(paths, "daemon.lock")?.lock()?;
+    let result = launch(paths);
     match result {
         Ok(status) => reply["result"] = status,
         Err(error) => reply["error"] = json!(error.to_string()),
@@ -352,9 +410,7 @@ pub fn command(paths: &Paths, candidate: Option<&str>) -> Result<()> {
         };
         w
     };
-    wire.0
-        .get_mut()
-        .set_read_timeout(Some(Duration::from_secs(45)))?;
+    wire.0.get_mut().set_read_timeout(None)?;
     let tool = env::var("SMIDDY_TOOL")
         .ok()
         .and_then(|v| v.parse::<u64>().ok());
