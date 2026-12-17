@@ -16,6 +16,29 @@ Reload replaces all plugins, including their in-memory state and pending work. S
 
 For an in-process example add `[[plugin]]` with `name = 'audit'` and `builtin = 'audit'` instead of `command`. It counts notifications, adds “Audit enabled.” to native requests, offers `audit_echo` (description in `tools/audit_echo.md`) and reports its count and last session/sequence via `smiddy plugins run audit_stats ''`.
 
+## No-commit guard
+
+This opt-in plugin adds one instruction to native requests, not Claude Code sessions:
+
+> Never run git commit or git push unless the user explicitly asks for it.
+
+This is not enforcement. The model can ignore it and the bash tool can still run git.
+
+Run `smiddy status` to initialize the [config directory](README.md) (`$SMIDDY_HOME/.config` if set).
+Copy [no-git-publish.py](examples/no-git-publish.py) there and append this to its `plugins.toml`, adjusting the absolute Python 3 path if needed:
+
+```toml
+[[plugin]]
+name = 'no-git-publish'
+command = ['/usr/bin/python3', '-I', 'no-git-publish.py']
+```
+
+Run `smiddy plugins reload`, then send a message with `smiddy --provider sim`.
+In Inspector (Ctrl+T) or `smiddy log --session 1 --json` (use your session number), find the `no-git-publish` plugin_record.
+It shows the rule and the system prompt hash; its payload's `seq` points to the matching `attempt_started` event.
+
+Without a plugin, add the same instruction to `prompts/system.md` in the config directory.
+
 ## External protocol v1
 
 One long-lived child per entry, working directory set to the config directory, no shell expansion. Read one UTF-8 JSON object per LF from stdin and flush exactly one JSON line on stdout. No unsolicited messages. Stderr is discarded. Requests are at most 1 MiB and responses at most 64 KiB including LF. Echo `v` and `id`. The first exchange registers hooks; all result fields below are optional:
