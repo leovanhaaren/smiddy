@@ -118,16 +118,6 @@ impl View {
                 let p = &e["payload"];
                 let text = p["text"].as_str().unwrap_or_default();
                 let kind = e["event"].as_str().unwrap_or_default();
-                // Inspector can stay open while a turn completes, without polling attention.
-                if kind == "user" {
-                    self.status = "running";
-                } else if kind == "agent_paused" {
-                    self.status = "paused";
-                } else if self.status != "uncertain"
-                    && let Some((status, _)) = log::Log::outcome(kind, p)
-                {
-                    self.status = status;
-                }
                 match kind {
                     "upgrade_rejected" => self
                         .history
@@ -136,6 +126,7 @@ impl View {
                         self.history.push_str(&format!("plugin_disabled: {text}\n"))
                     }
                     "user" => {
+                        self.status = "running";
                         self.turn_starts.push(self.history.len());
                         self.history.push_str(&format!("you: {text}\n"));
                     }
@@ -223,6 +214,7 @@ impl View {
                             let suffix = if args.len() > short.len() { "…" } else { "" };
                             format!("  {} {short}{suffix}\n", p["name"].as_str().unwrap_or("?"))
                         } else if p["attention"] == true {
+                            self.status = "uncertain";
                             self.step_failed = true;
                             self.history
                                 .push_str("attention: interrupted: outcome unknown\n");
@@ -261,6 +253,15 @@ impl View {
                     }
                     "attempt_settled" | "attempt_failed" | "turn_failed" | "agent_paused"
                     | "claude_uncertain" | "turn_cancelled" => {
+                        // Track display status while Inspector is open without polling
+                        // attention or reclassifying every streamed chunk.
+                        if kind == "agent_paused" {
+                            self.status = "paused";
+                        } else if self.status != "uncertain"
+                            && let Some((status, _)) = log::Log::outcome(kind, p)
+                        {
+                            self.status = status;
+                        }
                         self.flush_claude();
                         self.error.clear();
                         self.running = p["calls"].is_array();
