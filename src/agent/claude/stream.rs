@@ -66,9 +66,18 @@ impl<'a> Stream<'a> {
             "deltas":[{"us":self.start.elapsed().as_micros(),"kind":kind,"text":text}]}),
         )
     }
+    fn begin_message(&mut self, id: &str) {
+        if id != self.message && !self.message.is_empty() {
+            if !self.text.is_empty() && !self.text.ends_with('\n') {
+                self.text.push('\n');
+            }
+            self.partial.clear();
+        }
+        self.message = id.into();
+    }
     fn partial_event(&mut self, event: &Value) -> Result<()> {
         if event["type"] == "message_start" {
-            self.message = event["message"]["id"].as_str().unwrap_or_default().into();
+            self.begin_message(event["message"]["id"].as_str().unwrap_or_default());
             self.partial.clear();
         }
         if event["type"] == "content_block_start"
@@ -90,25 +99,33 @@ impl<'a> Stream<'a> {
     }
     fn assistant(&mut self, message: &Value) -> Result<()> {
         if let Some(id) = message["id"].as_str() {
-            if !self.message.is_empty() && id != self.message {
-                self.partial.clear();
-            }
-            self.message = id.into();
+            self.begin_message(id);
         }
         // Partial messages precede the corresponding complete content blocks.
         // Emit only the missing suffix, not a second copy of streamed prose.
-        for block in message["content"]
+        let blocks = message["content"]
             .as_array()
-            .context("missing assistant content")?
-        {
+            .context("missing assistant content")?;
+        let mut remaining = blocks.iter().filter(|b| b["type"] == "text").count();
+        for block in blocks {
             match block["type"].as_str() {
                 Some("text") => {
                     let text = block["text"].as_str().context("missing text")?;
-                    if self.partial.starts_with(text) {
+                    remaining -= 1;
+                    if remaining > 0 && self.partial.starts_with(text) {
                         self.partial.drain(..text.len());
                     } else {
-                        let suffix = text.strip_prefix(&self.partial).context("divergent text")?;
-                        self.delta("text", suffix)?;
+                        if let Some(suffix) = text.strip_prefix(&self.partial) {
+                            self.delta("text", suffix)?;
+                        } else {
+                            // Preserve streamed evidence; replace only this unconfirmed suffix.
+                            let bytes = self.partial.len();
+                            self.text.truncate(self.text.len() - bytes);
+                            self.text.push_str(text);
+                            check_secret(&json!(self.text))?;
+                            self.record("chunk_batch",None,json!({"claude":self.intent["claude"],"message":self.message,
+                                "deltas":[{"us":self.start.elapsed().as_micros(),"kind":"correction","bytes":bytes,"text":text}]}))?;
+                        }
                         self.partial.clear();
                     }
                 }

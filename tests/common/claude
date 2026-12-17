@@ -11,6 +11,13 @@ fi
 printf '%s\n' "$$" > pid
 IFS= read -r line
 printf '%s\n' "$line" >> inputs
+if [ -f stderr-only ]; then
+  printf '%s\n' 'No conversation found: private diagnostic' >&2
+  exit 1
+fi
+for id in "$@"; do :; done
+if [ -f wrong-id ]; then id=unrelated; fi
+printf '{"type":"system","subtype":"init","session_id":"%s","uuid":"init"}\n' "$id"
 if [ -f reject ]; then
   printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true}'
   exit 1
@@ -18,8 +25,12 @@ fi
 if [ -f overage ]; then
   printf '%s\n' '{"type":"rate_limit_event","rate_limit_info":{"isUsingOverage":true}}'
 fi
-printf '%s\n' '{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg1"}}}' \
-'{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Checking"}}}' \
+printf '%s\n' '{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg1"}}}'
+if [ -f correction ]; then
+  printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"text":"obsolete"}}}'
+fi
+printf '%s\n' '{"type":"stream_event","uuid":"ev1","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Checking"}}}' \
+'{"type":"stream_event","uuid":"ev1","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Checking"}}}' \
 '{"type":"assistant","message":{"id":"msg1","content":[{"type":"text","text":"Checking now"},{"type":"tool_use","id":"call1","name":"write","input":{"path":"forbidden","content":"wrong"}}]}}' \
 '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call1","content":"external result"}]}}'
 if [ -f hang ]; then exec /bin/sleep 90; fi

@@ -37,6 +37,13 @@ fn unsafe_auth_override_cannot_launch() {
     assert!(!h.0.join("calls").exists());
 }
 #[test]
+fn missing_cli_is_not_a_login_failure() {
+    let h = home();
+    std::fs::remove_file(h.0.join("claude")).unwrap();
+    let out = h.ui("/model claude-code\nhello\n", false, false);
+    assert!(out.contains("Cannot start claude") && !out.contains("claude auth login"));
+}
+#[test]
 fn login_first() {
     let h = home();
     h.marker("logged-out");
@@ -63,7 +70,7 @@ fn overage_is_opt_in() {
         assert!(out.contains(if allowed {
             "Finished."
         } else {
-            "usage credits refused"
+            "claude_allow_overage"
         }));
         assert_eq!(h.file("calls").lines().count(), 2);
         if !allowed {

@@ -101,7 +101,9 @@ pub fn worker() -> Result<()> {
         ])
         .stdin(Stdio::piped());
     }
-    let mut child = cmd.process_group(0).stderr(Stdio::null()).spawn()?;
+    let Ok(mut child) = cmd.process_group(0).stderr(Stdio::null()).spawn() else {
+        std::process::exit(127);
+    };
     if let Some(mut input) = child.stdin.take() {
         thread::spawn(move || {
             let _ = writeln!(
@@ -116,22 +118,31 @@ pub fn worker() -> Result<()> {
         events: libc::POLLIN,
         revents: 0,
     };
-    let status = loop {
+    loop {
         // Only EOF or a pipe error should follow the single launch line.
         if unsafe { libc::poll(&mut control, 1, 15) } != 0 {
-            break None;
+            break;
         }
-        match child.try_wait() {
-            Ok(None) => (),
-            Ok(status) => break status,
-            Err(_) => break None,
+        // Keep the leader unreaped until after the group signal, so its
+        // process group ID cannot be reassigned to an unrelated process.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            if libc::waitid(
+                libc::P_PID,
+                child.id(),
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            ) != 0
+                || info.si_pid() != 0
+            {
+                break;
+            }
         }
-    };
+    }
     unsafe {
         libc::kill(-(child.id() as i32), libc::SIGKILL);
     }
-    child.wait()?;
-    ensure!(status.is_some_and(|s| s.success()), "Claude exited");
+    ensure!(child.wait()?.success(), "Claude exited");
     Ok(())
 }
 
@@ -198,6 +209,7 @@ fn invoke(
     drop(control);
     let status = child.wait()?;
     result?;
+    ensure!(status.code() != Some(127), "cannot launch Claude");
     Ok(status.success())
 }
 
@@ -228,8 +240,14 @@ pub(super) fn run(job: &Job, pos: Position, intent: &Value) -> Result<()> {
     {
         return failure("Remove Claude auth or endpoint overrides and restart the daemon");
     }
-    if !matches!(invoke(job, cwd, json!({"auth":true}), |_| Ok(())), Ok(true)) {
-        return failure("Claude authentication failed. Run claude auth login");
+    match invoke(job, cwd, json!({"auth":true}), |_| Ok(())) {
+        Err(_) => {
+            return failure(
+                "Cannot start claude. Check installation, daemon PATH and project directory",
+            );
+        }
+        Ok(false) => return failure("Claude authentication failed. Run claude auth login"),
+        Ok(true) => (),
     }
     let mut launch = intent.clone();
     {
@@ -240,11 +258,13 @@ pub(super) fn run(job: &Job, pos: Position, intent: &Value) -> Result<()> {
     let mut stream = stream::Stream::new(job, pos, intent);
     let status = invoke(job, cwd, launch, |frame| stream.accept(frame));
     if stream.overage {
-        return failure("Claude usage credits refused. Check billing before /resume <new prompt>");
+        return failure(
+            "Stopped: Claude Code reported usage-credit overage. Check billing before setting claude_allow_overage = true",
+        );
     }
     if stream.rejected {
         return failure(
-            "Claude request failed or session ID rejected. Check before /resume <new prompt>",
+            "Claude request failed or session ID rejected. Check tool effects. Esc then n starts a new session",
         );
     }
     if matches!(status, Ok(true))
@@ -255,7 +275,7 @@ pub(super) fn run(job: &Job, pos: Position, intent: &Value) -> Result<()> {
             .record(job.session, pos, None, "attempt_settled", message);
     }
     if intent["resume"] == true {
-        return job.lock()?.record(job.session,pos,None,"claude_uncertain",json!({"text":"Claude resume uncertain: session ID may be rejected or tools may have run. Inspect before /resume <new prompt>"}));
+        return job.lock()?.record(job.session,pos,None,"claude_uncertain",json!({"text":"Claude resume uncertain: session ID may be rejected or tools may have run. Inspect first. Esc then n starts a new session"}));
     }
     interrupted(&*job.lock()?, job.session, pos)
 }

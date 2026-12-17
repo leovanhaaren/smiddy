@@ -3,6 +3,26 @@ mod claude;
 mod common;
 use claude::*;
 #[test]
+fn wrong_session_cannot_settle() {
+    let h = home();
+    h.marker("wrong-id");
+    let out = h.ui("/model claude-code\ncheck\n", false, false);
+    assert!(out.contains("uncertain") && !out.contains("Finished."));
+    assert_eq!(h.file("calls").lines().count(), 2);
+}
+#[test]
+fn complete_text_can_correct_a_partial() {
+    let h = home();
+    h.marker("correction");
+    let out = h.ui("/model claude-code\ncheck\n", false, true);
+    let frame = out
+        .split_inclusive("-- frame ")
+        .find(|f| f.contains("Claude usage:"))
+        .unwrap();
+    assert!(frame.contains("Checking now") && !frame.contains("obsolete"));
+    assert_eq!(h.file("calls").lines().count(), 2);
+}
+#[test]
 fn one_observation_per_block_and_no_native_dispatch() {
     let h = home();
     let keys = format!(
@@ -47,6 +67,10 @@ fn one_observation_per_block_and_no_native_dispatch() {
     }
     assert!(!h.0.join("forbidden").exists());
     let events = h.events();
+    assert_eq!(
+        events.last().unwrap()["payload"]["text"],
+        "Checking now\nFinished."
+    );
     for kind in ["claude_tool", "claude_result", "attempt_settled"] {
         assert_eq!(events.iter().filter(|e| e["event"] == kind).count(), 1);
     }

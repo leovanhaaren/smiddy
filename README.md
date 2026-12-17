@@ -25,6 +25,8 @@ The choice lasts for that session in this client until exit.
 For Claude Code use a trusted installation on the daemon's PATH and sign in with `claude auth login`.
 Choose `/model claude-code` or `smiddy --provider claude-code`.
 Claude receives only the new prompt and keeps its own history for this session and directory.
+After a successful turn, a normal follow-up on Claude Code continues the same ID with `--resume`.
+The daemon passes through only PATH, HOME, USER, LOGNAME, LANG, TMPDIR and SHELL, not proxy or certificate overrides.
 Its own permissions, prompts and tools apply, not smiddy's native tool settings.
 Ctrl+O shows observed inputs and result previews; Ctrl+T opens the log.
 Claude runs without provider keys or custom auth and endpoint overrides.

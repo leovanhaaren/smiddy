@@ -4,12 +4,13 @@ mod common;
 use claude::*;
 #[test]
 fn only_explicit_and_never_fallback() {
-    for rejected in [false, true] {
+    for mode in ["success", "reject", "stderr-only"] {
+        let rejected = mode != "success";
         let h = home();
         h.crash();
         std::fs::remove_file(h.0.join("hang")).unwrap();
         if rejected {
-            h.marker("reject");
+            h.marker(mode);
         }
         let before = h.file("calls");
         let id = before.split_whitespace().last().unwrap();
@@ -18,10 +19,14 @@ fn only_explicit_and_never_fallback() {
         assert_eq!(before, h.file("calls"));
         let out = h.ui("/resume inspect first\n", false, !rejected);
         assert!(out.contains(if rejected {
-            "session ID rejected"
+            "Esc then n starts a new session"
         } else {
             "Finished."
         }));
+        assert!(!out.contains("private diagnostic"));
+        if rejected {
+            assert!(out.contains("session ID"));
+        }
         let after = h.file("calls");
         assert_eq!(after.matches("--session-id").count(), 1);
         assert_eq!(after.matches("--resume").count(), 1);

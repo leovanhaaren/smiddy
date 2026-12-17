@@ -120,7 +120,15 @@ impl View {
                     }
                     "chunk_batch" => {
                         for d in p["deltas"].as_array().context("missing deltas")? {
-                            if d["kind"] == "text" {
+                            if self.claude && d["kind"] == "correction" {
+                                let bytes =
+                                    d["bytes"].as_u64().context("missing correction length")?
+                                        as usize;
+                                let keep = self.partial.len().saturating_sub(bytes);
+                                self.partial
+                                    .truncate(self.partial.floor_char_boundary(keep));
+                            }
+                            if d["kind"] == "text" || d["kind"] == "correction" {
                                 self.partial
                                     .push_str(d["text"].as_str().unwrap_or_default())
                             }
@@ -128,10 +136,18 @@ impl View {
                     }
                     "claude_tool" => {
                         self.flush_claude();
-                        self.history.push_str(&format!(
-                            "Claude tool: {}\n",
-                            p["name"].as_str().unwrap_or("?")
-                        ));
+                        let name = p["name"].as_str().unwrap_or("?");
+                        let hint = ["command", "path", "file_path"]
+                            .iter()
+                            .find_map(|k| p["args"][*k].as_str())
+                            .unwrap_or("");
+                        let label: String = format!("{name} {hint}")
+                            .chars()
+                            .take(64)
+                            .map(|c| if c.is_control() { ' ' } else { c })
+                            .collect();
+                        self.history
+                            .push_str(&format!("Claude tool: {}\n", label.trim_end()));
                         let args = p["args"].to_string();
                         let preview: String = args.chars().take(240).collect();
                         let suffix = if args.len() > preview.len() {
