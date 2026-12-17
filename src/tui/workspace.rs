@@ -201,9 +201,24 @@ impl Client<'_> {
         );
     }
     pub(super) fn draw(&mut self, f: &mut Frame) {
+        let mut area = f.area();
+        if let Some(version) = &self.upgrade {
+            let [main, line] =
+                Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(area);
+            area = main;
+            let mut message =
+                format!("smiddy upgraded to {version}; press Ctrl+R to reload this window");
+            if message.len() > line.width as usize {
+                message = format!("smiddy upgraded; Ctrl+R to reload: {version}");
+            }
+            f.render_widget(
+                Paragraph::new(self.reload_error.as_ref().unwrap_or(&message).as_str()).cyan(),
+                line,
+            );
+        }
         let v = &self.view;
         if v.inspector.active() {
-            v.inspector.draw(f, v.session);
+            v.inspector.draw(f, area, v.session);
             return;
         }
         let [title, body, bar, input] = Layout::vertical([
@@ -212,7 +227,7 @@ impl Client<'_> {
             Constraint::Length(1),
             Constraint::Length(1),
         ])
-        .areas(f.area());
+        .areas(area);
         let turn = v.anchor.map_or(v.turn, |i| i as i64 + 1);
         let heading = format!("Session {}  ·  turn {turn}", v.session);
         if self.workspace {
@@ -328,6 +343,8 @@ impl Client<'_> {
                 self.notice.clone()
             } else if !v.error.is_empty() {
                 v.error.clone()
+            } else if self.upgrade.is_some() && area.width <= 80 {
+                format!("{action}  /model  Esc Workspace  ^O tools  ^T Inspector  ↑↓ turn  ^C quit")
             } else {
                 format!(
                     "{action}  /model  Esc Workspace  Ctrl+O tools  Ctrl+T Inspector  ↑↓ turn  ^C quit"
@@ -338,5 +355,45 @@ impl Client<'_> {
             let offset = draft.line_width().saturating_sub(input.width as usize);
             f.render_widget(draft.scroll((0, offset as u16)), input);
         }
+    }
+}
+
+#[test]
+fn upgrade_line_keeps_session_draft_and_quit_visible() {
+    let (stream, _peer) = UnixStream::pair().unwrap();
+    let paths = Paths {
+        runtime: PathBuf::new(),
+        config: PathBuf::new(),
+        data: PathBuf::new(),
+    };
+    let mut client = Client::new(
+        paths,
+        Wire::new(stream).unwrap(),
+        Some("sim"),
+        3,
+        &json!({"version":"A"}),
+        &json!({"live":true}),
+    )
+    .unwrap();
+    client.view.input = "draft".into();
+    client.view.turn = 17;
+    client.upgrade = Some("0.1.0+abc1234.dirty".into());
+    for (width, height) in [(80, 24), (100, 30)] {
+        let mut term = ratatui::Terminal::new(TestBackend::new(width, height)).unwrap();
+        term.draw(|f| client.draw(f)).unwrap();
+        let rows: Vec<String> = term
+            .backend()
+            .buffer()
+            .content
+            .chunks(width as usize)
+            .map(|r| r.iter().map(|c| c.symbol()).collect())
+            .collect();
+        assert!(rows[0].contains("Session 3  ·  turn 17  ·  sim"));
+        assert!(rows[rows.len() - 3].contains("^C quit"));
+        assert!(rows[rows.len() - 2].contains("> draft▏"));
+        assert_eq!(
+            rows.last().unwrap().trim_end(),
+            "smiddy upgraded to 0.1.0+abc1234.dirty; press Ctrl+R to reload this window"
+        );
     }
 }

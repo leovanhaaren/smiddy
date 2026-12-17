@@ -109,6 +109,14 @@ fn slots(paths: &Paths) -> Result<Option<Slots>> {
 fn image(paths: &Paths, n: u8) -> PathBuf {
     paths.data.join(format!("smiddy-{n}"))
 }
+pub(crate) fn installed(paths: &Paths) -> Result<(File, PathBuf)> {
+    // Don't race a second handoff between reading the slot and exec.
+    let guard = lock(paths, "launch.lock")?;
+    guard.try_lock().context("daemon is restarting")?;
+    let [current, _] = slots(paths)?.context("no selected daemon build")?;
+    Ok((guard, image(paths, current)))
+}
+
 pub(super) fn selected(paths: &Paths) -> Result<PathBuf> {
     match slots(paths) {
         Ok(Some([current, _])) => Ok(image(paths, current)),

@@ -27,6 +27,7 @@ Check `smiddy status` for the running PID and `version`. Release builds include 
 Debug builds and builds without Git metadata use the package version; set `SMIDDY_BUILD_ID` at build time to override either form.
 Upgrade prints the old and new IDs on stderr and the new status JSON on stdout.
 For a scheduled upgrade, check `smiddy log --session 0 --json` for the restart event's old `version` and candidate `next_version`, or a rejection.
+After a change of build ID, open windows show a notice. Press Ctrl+R to reload from the selected daemon copy, keeping your session, scroll position and unsent drafts.
 Automatic starts use the selected copy in the data directory, not a replacement of your installed CLI.
 Use `smiddy daemon rollback` to restore the previous build even if the new one failed to start.
 

@@ -28,7 +28,44 @@ pub struct Inspector {
     scroll: u16,
     live_batch: String,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Position {
+    selected: Option<usize>,
+    follow: bool,
+    detail: String,
+    scroll: u16,
+    expanded: Vec<usize>,
+}
 impl Inspector {
+    pub fn position(&self) -> Position {
+        Position {
+            selected: self.selected,
+            follow: self.follow,
+            detail: self.detail.clone(),
+            scroll: self.scroll,
+            expanded: self
+                .nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, n)| n.expanded.then_some(i))
+                .collect(),
+        }
+    }
+    pub fn restore(&mut self, pos: Position) {
+        self.follow = pos.follow;
+        self.selected = if pos.follow {
+            self.turns.last().copied()
+        } else {
+            pos.selected.filter(|i| *i < self.nodes.len())
+        };
+        self.detail = pos.detail;
+        self.scroll = pos.scroll;
+        for i in pos.expanded {
+            if let Some(node) = self.nodes.get_mut(i) {
+                node.expanded = true;
+            }
+        }
+    }
     pub fn append(&mut self, e: &Value) -> Result<()> {
         let seq = e["seq"].as_i64().context("missing seq")?;
         let mut changed = self.nodes.is_empty();
@@ -227,14 +264,14 @@ impl Inspector {
         }
         Ok(())
     }
-    pub fn draw(&self, f: &mut Frame, session: i64) {
+    pub fn draw(&self, f: &mut Frame, area: ratatui::layout::Rect, session: i64) {
         let [title, tree, detail, hint] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Percentage(45),
             Constraint::Fill(1),
             Constraint::Length(1),
         ])
-        .areas(f.area());
+        .areas(area);
         let mode = if self.follow {
             "following live"
         } else {

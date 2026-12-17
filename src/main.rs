@@ -203,6 +203,7 @@ fn main() -> Result<()> {
             println!("{}", wire.call("replay", json!({"session":id}))?);
             Ok(())
         }
+        ["--reload"] => tui::reload(paths),
         ["--session", id] => tui::run(paths, None, id.parse()?),
         [] => tui::run(paths, None, 1),
         ["--provider", name] => tui::run(paths, Some(name), 1),

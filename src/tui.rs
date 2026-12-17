@@ -1,4 +1,6 @@
 use super::*;
+mod reload;
+pub use reload::reload;
 mod workspace;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
@@ -293,6 +295,7 @@ impl View {
     }
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Picker {
     entries: Vec<String>,
     current: Option<usize>,
@@ -310,19 +313,55 @@ struct Client<'a> {
     filtering: bool,
     filter: String,
     notice: String,
+    daemon_version: String,
+    upgrade: Option<String>,
+    reload_error: Option<String>,
     pending: Value,
     picker: Option<Picker>,
 }
 fn disconnected(e: &anyhow::Error) -> bool {
     e.is::<io::Error>() || e.to_string().starts_with("socket closed")
 }
-impl Client<'_> {
+impl<'a> Client<'a> {
+    fn new(
+        paths: Paths,
+        wire: Wire,
+        provider: Option<&'a str>,
+        session: i64,
+        hello: &Value,
+        state: &Value,
+    ) -> Result<Self> {
+        Ok(Client {
+            paths,
+            wire,
+            provider,
+            cached: Default::default(),
+            workspace: false,
+            rows: Vec::new(),
+            filtering: false,
+            filter: String::new(),
+            notice: String::new(),
+            daemon_version: hello["version"]
+                .as_str()
+                .context("missing daemon version")?
+                .to_owned(),
+            upgrade: None,
+            reload_error: None,
+            pending: Value::Null,
+            picker: None,
+            view: View {
+                session,
+                read_only: state["live"] == false,
+                ..View::default()
+            },
+        })
+    }
     fn refresh(&mut self) -> Result<bool> {
         match self.sync() {
             Ok(changed) => Ok(changed),
             Err(e) if !disconnected(&e) => Err(e),
             Err(_) => {
-                self.wire = daemon::reconnect(&self.paths)?;
+                self.reconnect()?;
                 self.sync()?;
                 Ok(true)
             }
@@ -368,7 +407,7 @@ impl Client<'_> {
             if !disconnected(&e) {
                 return Err(e);
             }
-            self.wire = daemon::reconnect(&self.paths)?;
+            self.reconnect()?;
             self.wire.call("submit", p)
         })?;
         if resume {
@@ -517,7 +556,13 @@ impl Client<'_> {
                     if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
                         break;
                     }
-                    self.key(k);
+                    if self.reload_key(k) {
+                        ratatui::restore();
+                        self.exec_reload();
+                        terminal = ratatui::init();
+                    } else {
+                        self.key(k);
+                    }
                 }
             }
             Ok(())
@@ -525,7 +570,7 @@ impl Client<'_> {
         ratatui::restore();
         result
     }
-    fn pipe(&mut self) -> Result<()> {
+    fn pipe(&mut self, reloaded: bool) -> Result<()> {
         let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 24))?;
         let keys = env::var_os("SMIDDY_KEYS").is_some();
         let mut draw = |client: &mut Self, key: bool| -> Result<bool> {
@@ -551,7 +596,7 @@ impl Client<'_> {
             output.push_str(&format!("-- frame {} --\n", client.view.cursor));
             print_frame(&output)
         };
-        if !draw(self, false)? {
+        if !draw(self, reloaded)? {
             return Ok(());
         }
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -576,6 +621,10 @@ impl Client<'_> {
             // Single terminal key sequences on their own line exercise the
             // interactive navigation path on the pipe's TestBackend.
             let key = match line.as_str() {
+                "\x12" if keys => Some(event::KeyEvent::new(
+                    KeyCode::Char('r'),
+                    KeyModifiers::CONTROL,
+                )),
                 "\x0f" => Some(event::KeyEvent::new(
                     KeyCode::Char('o'),
                     KeyModifiers::CONTROL,
@@ -601,7 +650,11 @@ impl Client<'_> {
             };
             if let Some(k) = key {
                 self.refresh()?;
-                self.key(k);
+                if self.reload_key(k) {
+                    self.exec_reload();
+                } else {
+                    self.key(k);
+                }
                 if !draw(self, true)? {
                     return Ok(());
                 }
@@ -645,38 +698,31 @@ fn print_frame(text: &str) -> Result<bool> {
     }
 }
 pub fn run(paths: Paths, provider: Option<&str>, session: i64) -> Result<()> {
+    start(paths, provider, session, None)
+}
+fn start(
+    paths: Paths,
+    provider: Option<&str>,
+    session: i64,
+    saved: Option<reload::Window>,
+) -> Result<()> {
     let mut wire = daemon::attach(&paths)?;
+    let hello = wire.call("hello", json!({}))?;
+    let reloaded = saved.is_some();
     if env::var_os("SMIDDY_BENCH_READY").is_some()
-        && !print_frame(&format!(
-            "ready {}\n",
-            wire.call("hello", json!({}))?["pid"]
-        ))?
+        && !print_frame(&format!("ready {}\n", hello["pid"]))?
     {
         return Ok(());
     }
     let state = wire.call("attach", json!({"session":session}))?;
-    let mut client = Client {
-        paths,
-        wire,
-        provider,
-        cached: Default::default(),
-        workspace: false,
-        rows: Vec::new(),
-        filtering: false,
-        filter: String::new(),
-        notice: String::new(),
-        pending: Value::Null,
-        picker: None,
-        view: View {
-            session,
-            read_only: state["live"] == false,
-            ..View::default()
-        },
-    };
+    let mut client = Client::new(paths, wire, provider, session, &hello, &state)?;
+    if let Some(window) = saved {
+        window.restore(&mut client)?;
+    }
     client.refresh()?;
     if io::stdin().is_terminal() && io::stdout().is_terminal() {
         client.interactive()
     } else {
-        client.pipe()
+        client.pipe(reloaded)
     }
 }
