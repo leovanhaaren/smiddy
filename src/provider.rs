@@ -60,6 +60,15 @@ pub fn settings(paths: &Paths, override_name: Option<&str>) -> Result<(Value, St
     config["max_steps"] = json!(int("max_steps", 50)?);
     ensure!(config["max_steps"] != 0, "max_steps must be positive");
     ensure!(config["sim_speed"] != 0, "sim_speed must be positive");
+    if name == "claude-code" {
+        ensure!(
+            selection.is_none(),
+            "Use /model claude-code without a model suffix"
+        );
+        config["allow_overage"] =
+            json!(cfg.get("claude_allow_overage").and_then(|v| v.as_bool()) == Some(true));
+        return Ok((config, String::new()));
+    }
     if name != "sim" {
         let p = providers
             .get(name)

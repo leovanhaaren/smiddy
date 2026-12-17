@@ -7,6 +7,7 @@ use std::{
     time::Instant,
 };
 
+pub mod claude;
 type Position = (i64, i64, i64);
 pub type Shared = Arc<Mutex<Log>>;
 pub fn database(db: &Shared) -> Result<std::sync::MutexGuard<'_, Log>> {
@@ -18,9 +19,14 @@ pub fn database(db: &Shared) -> Result<std::sync::MutexGuard<'_, Log>> {
 static AUTH_NAMES: std::sync::LazyLock<Mutex<std::collections::BTreeSet<String>>> =
     std::sync::LazyLock::new(|| {
         Mutex::new(
-            ["EXPLABS_API_KEY", "OPENROUTER_API_KEY", "OPENCODE_API_KEY"]
-                .map(str::to_owned)
-                .into(),
+            [
+                "ANTHROPIC_API_KEY",
+                "EXPLABS_API_KEY",
+                "OPENROUTER_API_KEY",
+                "OPENCODE_API_KEY",
+            ]
+            .map(str::to_owned)
+            .into(),
         )
     });
 
@@ -101,9 +107,8 @@ fn latest(log: &Log, session: i64, kind: &str) -> Result<Value> {
 }
 pub fn active(log: &Log, session: i64, kind: &str) -> Result<bool> {
     Ok(match kind {
-        "agent_paused" | "attempt_started" | "chunk_batch" | "tool_started" | "tool_finished" => {
-            true
-        }
+        "claude_started" | "claude_tool" | "claude_result" | "agent_paused" | "attempt_started"
+        | "chunk_batch" | "tool_started" | "tool_finished" => true,
         "attempt_settled" => latest(log, session, kind)?["calls"].is_array(),
         _ => false,
     })
@@ -140,6 +145,9 @@ fn resume(db: &Shared, log: &Log, session: i64) -> Result<()> {
         |r| r.get(0),
     )?;
     let intent = latest(log, session, "attempt_started")?;
+    if intent["claude"].is_string() {
+        return claude::interrupted(log, session, (turn, step, n));
+    }
     if matches!(kind.as_str(), "attempt_started" | "chunk_batch") {
         let cfg = load(log, &intent["config"])?;
         let tx = log.0.unchecked_transaction()?;
@@ -240,7 +248,11 @@ pub fn cancel(log: &Log, session: i64, expected: i64) -> Result<()> {
         pos,
         None,
         "turn_cancelled",
-        json!({"text":"Stopped"}),
+        if latest(log, session, "attempt_started")?["claude"].is_string() {
+            json!({"text":"Claude stopped. Check tool effects before /resume <new prompt>"})
+        } else {
+            json!({"text":"Stopped"})
+        },
     )?;
     tx.commit()?;
     Ok(())
@@ -274,6 +286,9 @@ pub fn launch(db: &Shared, session: i64, pos: Position, intent: Value, settled: 
     });
 }
 fn run(job: &Job, mut pos: Position, mut intent: Value, mut settled: Option<Value>) -> Result<()> {
+    if intent["claude"].is_string() {
+        return claude::run(job, pos, &intent);
+    }
     loop {
         let message = if let Some(done) = settled.take() {
             done

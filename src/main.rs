@@ -157,6 +157,9 @@ fn main() -> Result<()> {
     if args.first().is_some_and(|x| x == "bench") {
         return bench::run(&args[1..]);
     }
+    if args == ["claude-worker"] {
+        return agent::claude::worker();
+    }
     let paths = Paths::new()?;
     match args
         .iter()

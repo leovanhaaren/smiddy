@@ -20,7 +20,19 @@ Bash tools do not inherit variables ending in `_API_KEY`; this is not a sandbox.
 Start with `smiddy --provider openrouter` or type `/model opencode-go:claude-haiku-5-5` and press Enter in Assistant.
 Use `/model explabs` to return to its default model.
 The choice lasts for that session in this client until exit.
-**The next provider receives the conversation, including previous tool calls and results.**
+**The next HTTP provider receives the conversation, including native tool calls and results and settled Claude text.**
+
+For Claude Code use a trusted installation on the daemon's PATH and sign in with `claude auth login`.
+Choose `/model claude-code` or `smiddy --provider claude-code`.
+Claude receives only the new prompt and keeps its own history for this session and directory.
+Its own permissions, prompts and tools apply, not smiddy's native tool settings.
+Ctrl+O shows observed inputs and result previews; Ctrl+T opens the log.
+Claude runs without provider keys or custom auth and endpoint overrides.
+Billing may change. Smiddy stops on a reported overage unless `claude_allow_overage = true` in config.toml.
+This cannot prevent charges or tool effects before notification.
+After interruption, inspect the project before using `/resume <new prompt>` from the original directory.
+The same applies after stopping with Workspace x. Smiddy never retries Claude automatically.
+Resume requests the stored ID only; a killed CLI may not have saved its history. Start a new session if necessary.
 
 See [providers.toml](providers.toml) for the shipped catalog. Existing files are never overwritten; copy missing tables into older configurations.
 Each table names an uppercase `*_API_KEY` variable (never its value), HTTPS base URL and default model.
@@ -50,7 +62,7 @@ Scripted calls execute real tools. In contrast, `smiddy replay --session 1 --pro
   At the limit smiddy finishes the requested tools but makes no further request.
 - Write and edit replace regular files by rename. Existing permission bits are copied, not ownership, extended attributes or hard links.
   A crash may leave a temporary sibling named `.smiddy-*`.
-- Restart retries interrupted model requests (default `retry_cap = 2`) and can repeat reads.
+- Restart retries interrupted HTTP and sim requests (default `retry_cap = 2`) and can repeat reads.
   An unfinished write, edit or bash reports `interrupted: outcome unknown` instead of replaying.
   Calls in the batch that never started may still run after restart.
   Inspect the actual files and processes before requesting another change.

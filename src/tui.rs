@@ -25,6 +25,7 @@ struct View {
     running: bool,
     step_failed: bool,
     partial: String,
+    claude: bool,
     input: String,
     model: Option<String>,
     error: String,
@@ -53,7 +54,8 @@ impl View {
         }
         content.push_str(&self.history[start..end]);
         if self.busy && !self.running && end == self.history.len() {
-            content.push_str(&format!("smiddy: {}…", self.partial))
+            let speaker = if self.claude { "Claude" } else { "smiddy" };
+            content.push_str(&format!("{speaker}: {}…", self.partial))
         }
         let p = Paragraph::new(content).wrap(Wrap { trim: false });
         self.bottom = p
@@ -65,6 +67,13 @@ impl View {
             p.scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0)),
             body,
         );
+    }
+    fn flush_claude(&mut self) {
+        if self.claude && !self.partial.is_empty() {
+            self.history
+                .push_str(&format!("Claude: {}\n", self.partial));
+            self.partial.clear();
+        }
     }
     fn sync(&mut self, wire: &mut Wire) -> Result<bool> {
         let before = self.cursor;
@@ -84,6 +93,8 @@ impl View {
                     e["event"].as_str(),
                     Some(
                         "user"
+                            | "claude_tool"
+                            | "claude_result"
                             | "tool_started"
                             | "tool_finished"
                             | "attempt_settled"
@@ -102,6 +113,7 @@ impl View {
                         self.history.push_str(&format!("you: {text}\n"));
                     }
                     "attempt_started" => {
+                        self.claude = p["claude"].is_string();
                         self.running = false;
                         self.busy = true;
                         self.partial.clear()
@@ -113,6 +125,40 @@ impl View {
                                     .push_str(d["text"].as_str().unwrap_or_default())
                             }
                         }
+                    }
+                    "claude_tool" => {
+                        self.flush_claude();
+                        self.history.push_str(&format!(
+                            "Claude tool: {}\n",
+                            p["name"].as_str().unwrap_or("?")
+                        ));
+                        let args = p["args"].to_string();
+                        let preview: String = args.chars().take(240).collect();
+                        let suffix = if args.len() > preview.len() {
+                            "…"
+                        } else {
+                            ""
+                        };
+                        self.details
+                            .push((self.history.len(), format!("  {preview}{suffix}\n")));
+                    }
+                    "claude_result" => {
+                        self.flush_claude();
+                        if p["failed"] == true {
+                            self.history.push_str("Claude tool error\n");
+                        }
+                        let result = &p["result"];
+                        let preview = result
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| result.to_string());
+                        let preview: String = preview
+                            .chars()
+                            .take(240)
+                            .map(|c| if c.is_control() { ' ' } else { c })
+                            .collect();
+                        self.details
+                            .push((self.history.len(), format!("  result: {preview}\n")));
                     }
                     "tool_started" | "tool_finished" => {
                         let line = if e["event"] == "tool_started" {
@@ -158,11 +204,20 @@ impl View {
                         self.details.push((self.history.len(), line));
                     }
                     "attempt_settled" | "attempt_failed" | "turn_failed" | "agent_paused"
-                    | "turn_cancelled" => {
+                    | "claude_uncertain" | "turn_cancelled" => {
+                        self.flush_claude();
                         self.error.clear();
                         self.running = p["calls"].is_array();
                         self.busy = self.running;
-                        if !text.is_empty() {
+                        if self.claude && e["event"] == "attempt_settled" {
+                            let usage = &p["usage"];
+                            if !usage.is_null() {
+                                self.history.push_str(&format!(
+                                    "Claude usage: {} input, {} output tokens\n",
+                                    usage["input_tokens"], usage["output_tokens"]
+                                ));
+                            }
+                        } else if !text.is_empty() {
                             let suffix = if p["truncated"] == true {
                                 " [truncated]"
                             } else {
@@ -259,7 +314,15 @@ impl Client<'_> {
             std::process::id(),
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
         );
-        let p = json!({"session":self.view.session,"seen_turn":self.view.anchor.map_or(self.view.turn,|i|i as i64+1),"text":self.view.input,"provider":self.view.model.as_deref().or(self.provider),"request_id":id,"cwd":env::current_dir()?});
+        let input = self.view.input.trim_start();
+        let resume = input.split_whitespace().next() == Some("/resume");
+        let text = if resume {
+            input["/resume".len()..].trim_start()
+        } else {
+            &self.view.input
+        };
+        ensure!(!resume || !text.is_empty(), "Use /resume <new prompt>");
+        let p = json!({"session":self.view.session,"resume":resume,"seen_turn":self.view.anchor.map_or(self.view.turn,|i|i as i64+1),"text":text,"provider":self.view.model.as_deref().or(self.provider),"request_id":id,"cwd":env::current_dir()?});
         let r = self.wire.call("submit", p.clone()).or_else(|e| {
             if !disconnected(&e) {
                 return Err(e);
@@ -267,6 +330,9 @@ impl Client<'_> {
             self.wire = daemon::reconnect(&self.paths)?;
             self.wire.call("submit", p)
         })?;
+        if resume {
+            self.view.model = Some("claude-code".into());
+        }
         self.view.input.clear();
         self.view.anchor = None;
         self.view.top = None;

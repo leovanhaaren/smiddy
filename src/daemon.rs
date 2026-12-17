@@ -151,7 +151,13 @@ fn submit(paths: &Paths, db: &Shared, session: i64, p: &Value) -> Result<i64> {
         .as_str()
         .filter(|s| !s.trim().is_empty() && s.len() <= 16000)
         .context("prompt must be 1-16000 bytes")?;
-    let (config, system) = provider::settings(paths, p["provider"].as_str())?;
+    let explicit = p["resume"] == true;
+    let provider = if explicit {
+        Some("claude-code")
+    } else {
+        p["provider"].as_str()
+    };
+    let (config, system) = provider::settings(paths, provider)?;
     let cwd = match p.get("cwd") {
         Some(v) => PathBuf::from(v.as_str().context("invalid project path")?),
         None => env::current_dir()?,
@@ -176,7 +182,11 @@ fn submit(paths: &Paths, db: &Shared, session: i64, p: &Value) -> Result<i64> {
         "user",
         json!({"request_id":id,"text":text}),
     )?;
-    let intent = agent::intent(&log, session, paths, &config, &system, &cwd)?;
+    let intent = if config["name"] == "claude-code" {
+        agent::claude::intent(&log, session, &config, &cwd, explicit)?
+    } else {
+        agent::intent(&log, session, paths, &config, &system, &cwd)?
+    };
     log.record(
         session,
         (turn, 1, 1),
