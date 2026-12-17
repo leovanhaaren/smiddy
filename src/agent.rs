@@ -157,7 +157,7 @@ pub fn recover(db: &Shared) -> Result<()> {
 fn resume(db: &Shared, log: &Log, session: i64) -> Result<()> {
     let (turn, n, mut kind, cursor) = log.head(session)?;
     if kind == "agent_paused" {
-        kind=log.0.query_row("SELECT kind FROM events WHERE session_id=? AND kind!='agent_paused' AND kind NOT GLOB 'plugin_*' ORDER BY seq DESC LIMIT 1",[session],|r|r.get(0))?;
+        kind=log.0.query_row("SELECT kind FROM events WHERE session_id=? AND kind NOT IN ('agent_paused','upgrade_rejected') AND kind NOT GLOB 'plugin_*' ORDER BY seq DESC LIMIT 1",[session],|r|r.get(0))?;
     }
     if !active(log, session, &kind)? {
         return Ok(());
@@ -221,6 +221,7 @@ fn resume(db: &Shared, log: &Log, session: i64) -> Result<()> {
 // Check the turn under the writer lock on every commit. After cancellation
 // even a delayed HTTP response must not append to this or a later turn.
 struct Job {
+    ticket: daemon::upgrade::Ticket,
     db: Shared,
     session: i64,
     turn: i64,
@@ -295,7 +296,7 @@ pub fn cancel(log: &Log, session: i64, expected: i64) -> Result<()> {
 
 fn pause(log: &Log, session: i64) -> Result<()> {
     let (pos, kind): (Position, String) = log.0.query_row(
-        "SELECT turn,step,attempt,kind FROM events WHERE session_id=? AND kind NOT GLOB 'plugin_*' ORDER BY seq DESC LIMIT 1",
+        "SELECT turn,step,attempt,kind FROM events WHERE session_id=? AND kind!='upgrade_rejected' AND kind NOT GLOB 'plugin_*' ORDER BY seq DESC LIMIT 1",
         [session],
         |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?)),
     )?;
@@ -306,6 +307,7 @@ fn pause(log: &Log, session: i64) -> Result<()> {
 }
 pub fn launch(db: &Shared, session: i64, pos: Position, intent: Value, settled: Option<Value>) {
     let job = Job {
+        ticket: daemon::upgrade::job(),
         db: db.clone(),
         session,
         turn: pos.0,
@@ -325,7 +327,9 @@ fn run(job: &Job, mut pos: Position, mut intent: Value, mut settled: Option<Valu
         return claude::run(job, pos, &intent);
     }
     if intent["preparing"] == true {
+        job.ticket.boundary();
         let hooks = plugins::before(job.session, pos.0, pos.1);
+        job.ticket.boundary();
         let log = job.lock()?;
         if tools::stopping() {
             return Ok(());
@@ -376,11 +380,13 @@ fn run(job: &Job, mut pos: Position, mut intent: Value, mut settled: Option<Valu
         };
         let cwd = Path::new(intent["cwd"].as_str().context("missing project path")?);
         for call in calls {
+            job.ticket.boundary();
             if tools::stopping() {
                 return Ok(());
             }
             run_tool(job, pos, cwd, call, &intent["plugin_tools"])?;
         }
+        job.ticket.boundary();
         if tools::stopping() {
             return Ok(());
         }
@@ -400,6 +406,7 @@ fn run(job: &Job, mut pos: Position, mut intent: Value, mut settled: Option<Valu
         pos = (pos.0, pos.1 + 1, 1);
         drop(log);
         let hooks = plugins::before(job.session, pos.0, pos.1);
+        job.ticket.boundary();
         let log = job.lock()?;
         if tools::stopping() {
             return Ok(());
@@ -441,22 +448,26 @@ fn run_tool(job: &Job, pos: Position, cwd: &Path, call: &Value, registered: &Val
         }
         started
     };
-    let _guard = if name == "bash" {
+    let guard = if name == "bash" {
         Some(tools::begin()?)
     } else {
         None
     };
     drop(job.lock()?);
+    let shell = (name == "bash" && !started).then(daemon::upgrade::Shell::register);
     let (mut result, mut failed) = if started && !safe {
         (tools::UNKNOWN.to_owned(), true)
     } else {
         if let Some(owner) = registered[name]["owner"].as_str() {
             plugins::tool(owner, name, args, job.session).map(|result| (result, false))
         } else {
-            tools::execute(cwd, name, args, || job.lock().is_err())
+            tools::execute(cwd, name, args, shell.as_ref().map(|s| s.0), || {
+                job.lock().is_err()
+            })
         }
         .unwrap_or_else(|e| (format!("error: {e}"), true))
     };
+    let scheduled = shell.and_then(daemon::upgrade::Shell::finish);
     tools::boundary("effect");
     if check_secret(&json!(result)).is_err() {
         result = "error: credential in tool output".into();
@@ -473,6 +484,10 @@ fn run_tool(job: &Job, pos: Position, cwd: &Path, call: &Value, registered: &Val
         json!({"name":name,"result":result,"attention":attention,"failed":failed}),
     )?;
     tools::boundary("result");
+    drop(guard);
+    if let Some(candidate) = scheduled {
+        daemon::upgrade::committed(&job.db, job.session, candidate)?;
+    }
     Ok(())
 }
 

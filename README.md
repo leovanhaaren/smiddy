@@ -15,6 +15,18 @@ Edit `config.toml`, `providers.toml`, `prompts/system.md` and `tools/{read,write
 The default provider is explabs; `smiddy --provider sim` works offline.
 For HTTP providers set the corresponding daemon environment variable (`EXPLABS_API_KEY`, `OPENROUTER_API_KEY` or `OPENCODE_API_KEY`).
 Restart with `smiddy daemon restart` after environment changes.
+
+To switch daemon builds, run `cargo build --release` then `smiddy daemon upgrade target/release/smiddy`.
+Use only trusted binaries: `--self-test` uses fresh data but is not a sandbox.
+A schema mismatch rejects the update before drain.
+The daemon waits up to 10 seconds for a safe boundary, enough for short tool calls or streams without waiting indefinitely.
+It resumes between tools or steps on the new build. Claude Code must finish; on timeout the old daemon continues.
+The local reconnect target is 5 seconds after handoff, matching the daemon startup timeout.
+Inside a bash tool, `scheduled` means verification starts after the tool result commits.
+Check `smiddy status` for the running PID and version and `smiddy log --session 0 --json` for restart and rejection events.
+Automatic starts use the selected copy in the data directory, not a replacement of your installed CLI.
+Use `smiddy daemon rollback` to restore the previous build even if the new one failed to start.
+
 Plugins are off by default. See [Plugins](plugins.md) for the duration example, explicit `plugins.toml` loading, `smiddy plugins reload` and the JSONL protocol.
 Bash tools do not inherit variables ending in `_API_KEY`; this is not a sandbox.
 
