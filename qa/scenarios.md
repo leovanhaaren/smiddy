@@ -6,14 +6,15 @@ Keep that home for the entire row, then run `target/release/smiddy daemon stop` 
 
 | ID | Scenario | Builds on | Last passed | Found |
 | --- | --- | --- | --- | --- |
-| Q1 | Chat survives closing the window | - | S8 78ba7af | - |
+| Q1 | Chat survives closing the window | - | S9 f12b00a | - |
 | Q2 | Trace a streamed reply | Q1 | S8 78ba7af | - |
 | Q3 | Reschedule lunch and verify the edit | Q1, Q2 | S8 78ba7af | - |
 | Q4 | Keep a lunch draft while planning travel | Q1 | S8 78ba7af | - |
-| Q5 | Hand lunch planning to a second provider | Q1, Q4 | S8 78ba7af | - |
+| Q5 | Hand lunch planning to a second provider | Q1, Q4 | S9 f12b00a | - |
 | Q6 | Observe external tools and continue the conversation | Q3, Q5 | S8 78ba7af | - |
 | Q7 | Check response time against the event log | Q2, Q3 | S8 78ba7af | - |
-| Q8 | smiddy adds a model picker, rebuilds and upgrades itself | Q3 | not yet | explabs tool-call index bug (fixed in S5) |
+| Q8 | smiddy adds a model picker, rebuilds and upgrades itself | Q3 | not yet (picker built and switched; version and 80-column checks open) | explabs tool-call index bug (fixed in S5); commits without being asked |
+| Q9 | Pick a model from the /model picker | Q1, Q5 | S9 f12b00a | - |
 
 ### Q1
 
@@ -116,3 +117,7 @@ Start `target/release/smiddy --provider sim`, send `Time the lunch reply`, wait 
 ### Q8
 
 Live, not yet run here. In an isolated checkout with a separately approved live provider, ask smiddy to add a model picker, rebuild and upgrade itself. Verify the picker works and the conversation continues after the handoff. Separate live runner only.
+
+### Q9
+
+Offline, fresh home and `providers.toml` with one loopback entry as in Q5 (no keys needed to list). Run `target/release/smiddy --provider sim`, type `/model` and press Enter. Expect every configured `provider:model` plus `sim` with `(current)` on sim. Move with Down, Up, j and k; Esc closes with the header unchanged and the `/model` draft kept. Clear the draft, reopen, select the loopback entry with Enter and send `Check context`; expect its reply. Reopen, pick `sim`, send `Back` and expect `Hello, world!` with history intact. Type `jk on x / ok` with the picker closed and expect it unchanged. At 80x24 expect readable picker rows.
