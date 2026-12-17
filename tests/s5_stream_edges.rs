@@ -5,6 +5,59 @@ use common::Home;
 use http::*;
 use serde_json::Value;
 use serde_json::json;
+fn sparse_chat_calls(provider: &str, indexes: &[u64]) {
+    let h = Home::new();
+    let mut packets = vec![
+        chat(json!({"reasoning_content":"thinking"}), Value::Null),
+        chat(json!({"content":"Checking"}), Value::Null),
+    ];
+    // Deliver the pair in reverse to distinguish index order from arrival order.
+    for index in indexes.iter().rev() {
+        let args =
+            json!({"command":format!("printf {index} >> executions; printf result-{index}")});
+        packets.push(chat(
+            json!({"tool_calls":[{
+                "index":index,"id":format!("call-{index}"),"type":"function",
+                "function":{"name":"bash","arguments":args.to_string()}
+            }]}),
+            Value::Null,
+        ));
+    }
+    packets.push(chat(json!({}), json!("tool_calls")));
+    let server = serve(
+        setup(&h),
+        vec![sse(packets) + "data: [DONE]\n\n", completion(false)],
+    );
+    ok(run(&h, provider, "test"));
+    let requests = server.join().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(h.0.join("executions")).unwrap(),
+        indexes.iter().map(u64::to_string).collect::<String>()
+    );
+    let messages = requests[1]["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3 + indexes.len());
+    for (n, index) in indexes.iter().enumerate() {
+        let id = format!("call-{index}");
+        assert_eq!(messages[2]["tool_calls"][n]["id"], id);
+        assert_eq!(
+            messages[3 + n],
+            json!({"role":"tool","tool_call_id":id,"content":format!("exit status: 0\nresult-{index}")})
+        );
+    }
+}
+
+#[test]
+fn sparse_explabs_call_after_reasoning_and_text() {
+    sparse_chat_calls("explabs", &[2]);
+}
+
+#[test]
+fn sparse_chat_calls_preserve_index_order() {
+    for provider in ["explabs", "openrouter", "opencode-go:kimi-k3.1-pro"] {
+        sparse_chat_calls(provider, &[1, 3]);
+    }
+}
+
 #[test]
 fn interleaved_calls_split_utf8_late_identity_and_usage() {
     let h = Home::new();

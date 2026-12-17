@@ -294,10 +294,7 @@ impl Response {
             );
             let mut ids = std::collections::HashSet::new();
             let mut calls = Vec::new();
-            ensure!(
-                self.calls.keys().copied().eq(0..self.calls.len() as u64),
-                "missing call index"
-            );
+            // Some providers count text and thinking blocks too, so tool indexes can have gaps.
             for call in self.calls.into_values().chain(self.unindexed) {
                 let id = call.id.context("missing id")?;
                 let name = call.name.context("missing name")?;
