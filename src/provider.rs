@@ -233,6 +233,11 @@ impl Request {
                     .as_array()
                     .context("missing sim step")?;
                 for packet in packets {
+                    if let Some(ms) = packet["at_ms"].as_u64() {
+                        std::thread::sleep(
+                            Duration::from_millis(ms).saturating_sub(start.elapsed()),
+                        );
+                    }
                     decode(&packet.to_string(), start, &tx)?;
                 }
                 return Ok(());

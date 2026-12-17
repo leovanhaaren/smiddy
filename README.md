@@ -15,9 +15,19 @@ Edit `config.toml`, `providers.toml`, `prompts/system.md` and `tools/{read,write
 After changing the environment (including `EXPLABS_API_KEY`), run `smiddy daemon restart`.
 The default provider is explabs; `smiddy --provider sim` works offline.
 For scripted sim, put an array of steps in `sim.json` in that config directory.
-Each step is an array of Chat Completions stream packets, without SSE framing.
+Each step is an array of Chat Completions stream packets, without SSE framing. Optional packet field `at_ms` sets its offset from step start.
 Scripted calls execute real tools. In contrast, `smiddy replay --session 1 --provider sim` only replays recorded events.
 
+- Start in Assistant. Enter sends, up/down moves between turns and Esc opens Workspace.
+  There, j/k or up/down selects a session, Enter returns to its composer, n creates a session,
+  / filters by number, prompt, status or outcome (Enter applies, Esc clears), and x stops the selected turn.
+  PgUp/PgDn scroll long replies. Drafts and positions last until this client exits. Replay sessions are read only.
+- A dot marks pending attention. In Workspace, o opens and acknowledges the oldest item across sessions, even outside a filter.
+  Sending a follow-up acknowledges the latest visible outcome unless the session still has uncertain effects.
+  Each turn gets one item: uncertain effects take priority over a later reply, then failure or a final answer.
+  A reply ending in a question mark or cut off at the length limit is labeled "needs input".
+  A stopped turn has no notification unless an effect is uncertain.
+  Stopping cannot undo tools already started; inspect changes before resuming.
 - Ctrl+O toggles tool details. Ctrl+T opens Inspector; right opens a node and Esc returns.
 - Read and edit expect UTF-8 files up to 1 MiB. Edit needs one exact match.
   Bash returns up to 1 MiB of combined output. Background jobs in its process group end with the call.

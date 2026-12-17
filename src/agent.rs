@@ -31,7 +31,14 @@ pub fn check_secret(value: &Value) -> Result<()> {
     Ok(())
 }
 
-pub fn intent(log: &Log, paths: &Paths, config: &Value, system: &str, cwd: &Path) -> Result<Value> {
+pub fn intent(
+    log: &Log,
+    session: i64,
+    paths: &Paths,
+    config: &Value,
+    system: &str,
+    cwd: &Path,
+) -> Result<Value> {
     let mut descriptions = json!({});
     for (name, _, _) in tools::DEFINITIONS {
         let description = fs::read_to_string(paths.config.join(format!("tools/{name}.md")))?;
@@ -39,7 +46,7 @@ pub fn intent(log: &Log, paths: &Paths, config: &Value, system: &str, cwd: &Path
         descriptions[name] = json!(log.blob(&description)?);
     }
     let mut intent = json!({"system":log.blob(system)?,"config":log.blob(&config.to_string())?,
-        "context":log.context()?,"cwd":cwd,"tools":descriptions});
+        "context":log.context(session)?,"cwd":cwd,"tools":descriptions});
     let script = paths.config.join("sim.json");
     if config["name"] == "sim" && script.try_exists()? {
         let script = fs::read_to_string(script)?;
@@ -56,10 +63,10 @@ fn load(log: &Log, reference: &Value) -> Result<Value> {
         reference.as_str().context("missing blob reference")?,
     )?)?)
 }
-fn latest(log: &Log, kind: &str) -> Result<Value> {
+fn latest(log: &Log, session: i64, kind: &str) -> Result<Value> {
     let raw: String = log.0.query_row(
-        "SELECT payload FROM events WHERE session_id=1 AND kind=? ORDER BY seq DESC LIMIT 1",
-        [kind],
+        "SELECT payload FROM events WHERE session_id=? AND kind=? ORDER BY seq DESC LIMIT 1",
+        (session, kind),
         |r| r.get(0),
     )?;
     let payload: Value = serde_json::from_str(&raw)?;
@@ -69,38 +76,60 @@ fn latest(log: &Log, kind: &str) -> Result<Value> {
         Ok(payload)
     }
 }
-pub fn active(log: &Log, kind: &str) -> Result<bool> {
+pub fn active(log: &Log, session: i64, kind: &str) -> Result<bool> {
     Ok(match kind {
         "agent_paused" | "attempt_started" | "chunk_batch" | "tool_started" | "tool_finished" => {
             true
         }
-        "attempt_settled" => latest(log, kind)?["calls"].is_array(),
+        "attempt_settled" => latest(log, session, kind)?["calls"].is_array(),
         _ => false,
     })
 }
 
 pub fn recover(db: &Shared) -> Result<()> {
     let log = database(db)?;
-    let (turn, n, mut kind, cursor) = log.head()?;
-    if kind == "agent_paused" {
-        kind=log.0.query_row("SELECT kind FROM events WHERE session_id=1 AND kind!='agent_paused' ORDER BY seq DESC LIMIT 1",[],|r|r.get(0))?;
+    let sessions = log
+        .0
+        .prepare("SELECT id FROM live_sessions")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    for session in sessions {
+        if resume(db, &log, session).is_err() {
+            // Never print blob contents or provider errors. A bad intent in
+            // one session must not strand other recoverable turns.
+            eprintln!("Session {session}: could not recover the last intent");
+            pause(&log, session)?;
+        }
     }
-    if !active(&log, &kind)? {
+    Ok(())
+}
+fn resume(db: &Shared, log: &Log, session: i64) -> Result<()> {
+    let (turn, n, mut kind, cursor) = log.head(session)?;
+    if kind == "agent_paused" {
+        kind=log.0.query_row("SELECT kind FROM events WHERE session_id=? AND kind!='agent_paused' ORDER BY seq DESC LIMIT 1",[session],|r|r.get(0))?;
+    }
+    if !active(log, session, &kind)? {
         return Ok(());
     }
     let step = log.0.query_row(
-        "SELECT step FROM events WHERE session_id=1 AND seq=?",
-        [cursor],
+        "SELECT step FROM events WHERE session_id=? AND seq=?",
+        [session, cursor],
         |r| r.get(0),
     )?;
-    let intent = latest(&log, "attempt_started")?;
+    let intent = latest(log, session, "attempt_started")?;
     if matches!(kind.as_str(), "attempt_started" | "chunk_batch") {
-        let cfg = load(&log, &intent["config"])?;
+        let cfg = load(log, &intent["config"])?;
         let tx = log.0.unchecked_transaction()?;
-        log.record(1, (turn, step, n), None, "attempt_interrupted", json!({}))?;
+        log.record(
+            session,
+            (turn, step, n),
+            None,
+            "attempt_interrupted",
+            json!({}),
+        )?;
         if n > cfg["retry_cap"].as_i64().context("invalid retry cap")? {
             log.record(
-                1,
+                session,
                 (turn, step, n),
                 None,
                 "attempt_failed",
@@ -109,45 +138,124 @@ pub fn recover(db: &Shared) -> Result<()> {
             tx.commit()?;
         } else {
             let next = (turn, step, n + 1);
-            log.record(1, next, None, "attempt_started", intent.clone())?;
+            log.record(session, next, None, "attempt_started", intent.clone())?;
             tx.commit()?;
-            launch(db, next, intent, None);
+            launch(db, session, next, intent, None);
         }
     } else {
         launch(
             db,
+            session,
             (turn, step, n),
             intent,
-            Some(latest(&log, "attempt_settled")?),
+            Some(latest(log, session, "attempt_settled")?),
         );
     }
     Ok(())
 }
 
-pub fn launch(db: &Shared, pos: Position, intent: Value, settled: Option<Value>) {
-    let db = db.clone();
+// Check the turn under the writer lock on every commit. After cancellation
+// even a delayed HTTP response must not append to this or a later turn.
+struct Job {
+    db: Shared,
+    session: i64,
+    turn: i64,
+}
+impl Job {
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Log>> {
+        let log = database(&self.db)?;
+        let (turn, _, kind, _) = log.head(self.session)?;
+        ensure!(
+            turn == self.turn && kind != "turn_cancelled",
+            "turn stopped"
+        );
+        Ok(log)
+    }
+}
+
+pub fn cancel(log: &Log, session: i64, expected: i64) -> Result<()> {
+    let (turn, n, kind, cursor) = log.head(session)?;
+    ensure!(
+        log.live(session)?
+            && turn == expected
+            && kind != "agent_paused"
+            && active(log, session, &kind)?,
+        "turn is not running"
+    );
+    let step = log.0.query_row(
+        "SELECT step FROM events WHERE session_id=? AND seq=?",
+        [session, cursor],
+        |r| r.get(0),
+    )?;
+    let pos = (turn, step, n);
+    let tx = log.0.unchecked_transaction()?;
+    // The next request must have one result for every assistant tool call,
+    // including siblings the user stopped before dispatch.
+    if matches!(
+        kind.as_str(),
+        "attempt_settled" | "tool_started" | "tool_finished"
+    ) {
+        let message = latest(log, session, "attempt_settled")?;
+        for call in message["calls"].as_array().context("missing calls")? {
+            let id = call["id"].as_str().context("missing call id")?;
+            let (started, finished) = tool_state(log, session, pos, id)?;
+            if !finished {
+                let unknown = started && call["name"] != "read";
+                let result = if unknown { tools::UNKNOWN } else { "cancelled" };
+                log.record(
+                    session,
+                    pos,
+                    Some(id),
+                    "tool_finished",
+                    json!({"name":call["name"],"result":result,"attention":unknown,"failed":true}),
+                )?;
+            }
+        }
+    }
+    log.record(
+        session,
+        pos,
+        None,
+        "turn_cancelled",
+        json!({"text":"Stopped"}),
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn pause(log: &Log, session: i64) -> Result<()> {
+    let (pos, kind): (Position, String) = log.0.query_row(
+        "SELECT turn,step,attempt,kind FROM events WHERE session_id=? ORDER BY seq DESC LIMIT 1",
+        [session],
+        |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?)),
+    )?;
+    if kind != "agent_paused" {
+        log.record(session,pos,None,"agent_paused",json!({"text":"Agent paused: could not record or recover progress. Run smiddy daemon restart."}))?;
+    }
+    Ok(())
+}
+pub fn launch(db: &Shared, session: i64, pos: Position, intent: Value, settled: Option<Value>) {
+    let job = Job {
+        db: db.clone(),
+        session,
+        turn: pos.0,
+    };
     thread::spawn(move || {
-        if run(&db, pos, intent, settled).is_err() {
+        if run(&job, pos, intent, settled).is_err() {
             // Don't close an uncertain intent with an attempt failure. Restart
             // must reconcile the last committed boundary.
-            if let Ok(log) = database(&db)
-                && let Ok(last)=log.0.query_row("SELECT turn,step,attempt FROM events WHERE session_id=1 ORDER BY seq DESC LIMIT 1",[],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))) {
-                let _=log.record(1,last,None,"agent_paused",json!({"text":"Agent paused: could not record progress. Run smiddy daemon restart."}));
+            if let Ok(log) = job.lock() {
+                let _ = pause(&log, session);
             }
         }
     });
 }
-fn run(
-    db: &Shared,
-    mut pos: Position,
-    mut intent: Value,
-    mut settled: Option<Value>,
-) -> Result<()> {
+fn run(job: &Job, mut pos: Position, mut intent: Value, mut settled: Option<Value>) -> Result<()> {
     loop {
         let message = if let Some(done) = settled.take() {
             done
         } else {
-            match consume(db, pos, &intent) {
+            match consume(job, pos, &intent) {
                 Ok(message) => message,
                 Err(error) => {
                     // Never retain raw HTTP errors: URLs, response bodies and headers are untrusted.
@@ -167,8 +275,8 @@ fn run(
                         "invalid or incomplete response".into()
                     };
 
-                    return database(db)?.record(
-                        1,
+                    return job.lock()?.record(
+                        job.session,
                         pos,
                         None,
                         "attempt_failed",
@@ -185,18 +293,18 @@ fn run(
             if tools::stopping() {
                 return Ok(());
             }
-            run_tool(db, pos, cwd, call)?;
+            run_tool(job, pos, cwd, call)?;
         }
         if tools::stopping() {
             return Ok(());
         }
-        let log = database(db)?;
+        let log = job.lock()?;
         let limit = load(&log, &intent["config"])?["max_steps"]
             .as_i64()
             .unwrap_or(50);
         if pos.1 >= limit {
             return log.record(
-                1,
+                job.session,
                 pos,
                 None,
                 "turn_failed",
@@ -204,22 +312,25 @@ fn run(
             );
         }
         pos = (pos.0, pos.1 + 1, 1);
-        intent["context"] = json!(log.context()?);
-        log.record(1, pos, None, "attempt_started", intent.clone())?;
+        intent["context"] = json!(log.context(job.session)?);
+        log.record(job.session, pos, None, "attempt_started", intent.clone())?;
     }
 }
 
-fn run_tool(db: &Shared, pos: Position, cwd: &Path, call: &Value) -> Result<()> {
+fn tool_state(log: &Log, session: i64, pos: Position, id: &str) -> Result<(bool, bool)> {
+    Ok(log.0.query_row(
+            "SELECT count(*) FILTER(WHERE kind='tool_started'),count(*) FILTER(WHERE kind='tool_finished')
+             FROM events WHERE session_id=? AND turn=? AND step=? AND attempt=? AND call_id=?",
+            (session,pos.0,pos.1,pos.2,id),|r|Ok((r.get(0)?,r.get(1)?)))?)
+}
+fn run_tool(job: &Job, pos: Position, cwd: &Path, call: &Value) -> Result<()> {
     let name = call["name"].as_str().context("missing name")?;
     let id = call["id"].as_str().context("missing call id")?;
     let args = &call["args"];
     let safe = name == "read";
     let started = {
-        let log = database(db)?;
-        let (started,finished):(bool,bool)=log.0.query_row(
-            "SELECT count(*) FILTER(WHERE kind='tool_started'),count(*) FILTER(WHERE kind='tool_finished')
-             FROM events WHERE session_id=1 AND turn=? AND step=? AND attempt=? AND call_id=?",
-            (pos.0,pos.1,pos.2,id),|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let log = job.lock()?;
+        let (started, finished) = tool_state(&log, job.session, pos, id)?;
         if finished {
             return Ok(());
         }
@@ -227,7 +338,7 @@ fn run_tool(db: &Shared, pos: Position, cwd: &Path, call: &Value) -> Result<()> 
             tools::boundary("before");
             let replay = if safe { "safe" } else { "unsafe" };
             log.record(
-                1,
+                job.session,
                 pos,
                 Some(id),
                 "tool_started",
@@ -242,10 +353,12 @@ fn run_tool(db: &Shared, pos: Position, cwd: &Path, call: &Value) -> Result<()> 
     } else {
         None
     };
+    drop(job.lock()?);
     let (mut result, mut failed) = if started && !safe {
         (tools::UNKNOWN.to_owned(), true)
     } else {
-        tools::execute(cwd, name, args).unwrap_or_else(|e| (format!("error: {e}"), true))
+        tools::execute(cwd, name, args, || job.lock().is_err())
+            .unwrap_or_else(|e| (format!("error: {e}"), true))
     };
     tools::boundary("effect");
     if check_secret(&json!(result)).is_err() {
@@ -253,8 +366,8 @@ fn run_tool(db: &Shared, pos: Position, cwd: &Path, call: &Value) -> Result<()> 
         failed = true;
     }
     let attention = started && !safe || name == "bash" && result == tools::UNKNOWN;
-    database(db)?.record(
-        1,
+    job.lock()?.record(
+        job.session,
         pos,
         Some(id),
         "tool_finished",
@@ -264,9 +377,9 @@ fn run_tool(db: &Shared, pos: Position, cwd: &Path, call: &Value) -> Result<()> 
     Ok(())
 }
 
-fn consume(db: &Shared, pos: Position, intent: &Value) -> Result<Value> {
+fn consume(job: &Job, pos: Position, intent: &Value) -> Result<Value> {
     let request = {
-        let log = database(db)?;
+        let log = job.lock()?;
         let mut tools = Vec::new();
         if let Some(descriptions) = intent["tools"].as_object() {
             for (name, id) in descriptions {
@@ -279,7 +392,7 @@ fn consume(db: &Shared, pos: Position, intent: &Value) -> Result<Value> {
         Request {
             config: load(&log, &intent["config"])?,
             messages: log.messages(
-                1,
+                job.session,
                 &intent["context"],
                 intent["system"]
                     .as_str()
@@ -300,13 +413,28 @@ fn consume(db: &Shared, pos: Position, intent: &Value) -> Result<Value> {
     let mut reply = provider::Response::default();
     crate::batch::drain(
         || start.elapsed(),
-        |timeout| rx.recv_timeout(timeout),
+        |timeout| match rx.recv_timeout(timeout) {
+            Err(mpsc::RecvTimeoutError::Timeout) if job.lock().is_err() => {
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            }
+            other => other,
+        },
         |chunks| {
             check_secret(&json!(chunks))?;
             reply.consume(chunks)?;
-            database(db)?.record(1, pos, None, "chunk_batch", json!({"deltas":chunks}))
+            let start = Instant::now();
+            job.lock()?.record(
+                job.session,
+                pos,
+                None,
+                "chunk_batch",
+                json!({"deltas":chunks}),
+            )?;
+            bench::workspace::committed(start);
+            Ok(())
         },
     )?;
+    drop(job.lock()?);
     worker
         .join()
         .map_err(|_| anyhow::anyhow!("provider stopped"))??;
@@ -317,6 +445,7 @@ fn consume(db: &Shared, pos: Position, intent: &Value) -> Result<Value> {
         "tools were not requested"
     );
     check_secret(&message)?;
-    database(db)?.record(1, pos, None, "attempt_settled", message.clone())?;
+    job.lock()?
+        .record(job.session, pos, None, "attempt_settled", message.clone())?;
     Ok(message)
 }

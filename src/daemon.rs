@@ -32,7 +32,10 @@ fn connect(paths: &Paths) -> Result<Option<Wire>> {
     match UnixStream::connect(paths.socket()) {
         Ok(socket) => {
             let mut wire = Wire::new(socket)?;
-            wire.call("hello", json!({}))?;
+            ensure!(
+                wire.call("hello", json!({}))?["workspace"] == true,
+                "daemon lacks workspace support; run smiddy daemon restart"
+            );
             Ok(Some(wire))
         }
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
@@ -120,25 +123,30 @@ pub fn stop(paths: &Paths, restart: bool) -> Result<()> {
 }
 
 use crate::agent::{Shared, database};
-fn submit(paths: &Paths, db: &Shared, p: &Value) -> Result<i64> {
+fn submit(paths: &Paths, db: &Shared, session: i64, p: &Value) -> Result<i64> {
     let log = database(db)?;
+    ensure!(log.live(session)?, "unknown or read-only session");
     let id = p["request_id"]
         .as_str()
         .filter(|s| !s.is_empty() && s.len() <= 128)
         .context("invalid request_id")?;
-    if let Some(existing) = log
+    if let Some((owner,existing)) = log
         .0
         .query_row(
-            "SELECT turn FROM events WHERE session_id=1 AND kind='user' AND json_extract(payload,'$.request_id')=?",
+            "SELECT session_id,turn FROM events WHERE kind='user' AND json_extract(payload,'$.request_id')=?",
             [id],
-            |r| r.get(0),
+            |r| Ok((r.get::<_,i64>(0)?,r.get(1)?)),
         )
         .optional()?
     {
+        ensure!(owner==session,"request_id belongs to another session");
         return Ok(existing);
     }
-    let (last, _, kind, _) = log.head()?;
-    ensure!(!agent::active(&log, &kind)?, "a reply is in progress");
+    let (last, _, kind, _) = log.head(session)?;
+    ensure!(
+        !agent::active(&log, session, &kind)?,
+        "a reply is in progress"
+    );
     let text = p["text"]
         .as_str()
         .filter(|s| !s.trim().is_empty() && s.len() <= 16000)
@@ -159,18 +167,33 @@ fn submit(paths: &Paths, db: &Shared, p: &Value) -> Result<i64> {
     }
     let turn = last + 1;
     let tx = log.0.unchecked_transaction()?;
-    log.append(turn, 1, "user", json!({"request_id":id,"text":text}))?;
-    let intent = agent::intent(&log, paths, &config, &system, &cwd)?;
-    log.append(turn, 1, "attempt_started", intent.clone())?;
+    if p["seen_turn"] == last && !log.uncertain(session)? {
+        log.handle(session, last)?;
+    }
+    log.record(
+        session,
+        (turn, 1, 1),
+        None,
+        "user",
+        json!({"request_id":id,"text":text}),
+    )?;
+    let intent = agent::intent(&log, session, paths, &config, &system, &cwd)?;
+    log.record(
+        session,
+        (turn, 1, 1),
+        None,
+        "attempt_started",
+        intent.clone(),
+    )?;
     tx.commit()?;
-    agent::launch(db, (turn, 1, 1), intent, None);
+    agent::launch(db, session, (turn, 1, 1), intent, None);
     Ok(turn)
 }
 
 fn handle(paths: &Paths, db: &Shared, r: &Value) -> Result<Value> {
     let p = &r["params"];
     if r["method"] == "hello" {
-        return Ok(json!({"v":1,"pid":std::process::id()}));
+        return Ok(json!({"v":1,"pid":std::process::id(),"workspace":true}));
     }
     // Lifecycle methods must survive a version change so explicit restart works.
     if r["method"] == "stop" {
@@ -179,14 +202,35 @@ fn handle(paths: &Paths, db: &Shared, r: &Value) -> Result<Value> {
         return Ok(json!(true));
     }
     ensure!(r["v"] == 1, "protocol mismatch; run smiddy daemon restart");
+    let session = match p.get("session") {
+        Some(v) => v.as_i64().context("invalid session")?,
+        None => 1,
+    };
     Ok(match r["method"].as_str().unwrap_or_default() {
+        "pending" => database(db)?.pending()?,
+        "commit_samples" => bench::workspace::samples()?,
+        "create" => json!({"session":database(db)?.create()?}),
+        "list" => Value::Array(database(db)?.list(p["after"].as_i64().unwrap_or(0))?),
+        "handle" => {
+            database(db)?.handle(session, p["turn"].as_i64().context("missing turn")?)?;
+            json!(true)
+        }
+        "cancel" => {
+            agent::cancel(
+                &*database(db)?,
+                session,
+                p["turn"].as_i64().context("missing turn")?,
+            )?;
+            json!(true)
+        }
         "attach" => {
             let log = database(db)?;
-            let (turn, attempt, kind, cursor) = log.head()?;
-            let attention:bool=log.0.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE session_id=1 AND kind='tool_finished' AND json_extract(payload,'$.attention')=1)",[],|r|r.get(0))?;
-            json!({"session":1,"turn":turn,"attempt":attempt,"kind":kind,"cursor":cursor,"attention":attention})
+            let (turn, attempt, kind, cursor) = log.head(session)?;
+            json!({"session":session,"turn":turn,"attempt":attempt,"kind":kind,"cursor":cursor,"attention":log.uncertain(session)?,"live":log.live(session)?})
         }
-        "events" => database(db)?.next(p["after_seq"].as_i64().context("missing cursor")?)?,
+        "events" => {
+            database(db)?.next(session, p["after_seq"].as_i64().context("missing cursor")?)?
+        }
         "cursor" => json!(database(db)?.cursor(p["session"].as_i64().context("missing session")?)?),
         "page" => Value::Array(database(db)?.page(
             p["session"].as_i64().context("missing session")?,
@@ -212,7 +256,7 @@ fn handle(paths: &Paths, db: &Shared, r: &Value) -> Result<Value> {
                     })?;
             json!({"part":part,"total":total})
         }
-        "submit" => json!({"turn":submit(paths,db,p)?}),
+        "submit" => json!({"turn":submit(paths,db,session,p)?}),
         _ => bail!("unknown method"),
     })
 }
@@ -220,6 +264,9 @@ fn client(paths: &Paths, db: &Shared, socket: UnixStream) -> Result<()> {
     let mut wire = Wire::new(socket)?;
     loop {
         let r = wire.read()?;
+        if r["v"] == 1 && r["method"] == "subscribe" {
+            return subscribe(db, wire, &r);
+        }
         let mut reply = json!({"id":r["id"]});
         match handle(paths, db, &r) {
             Ok(v) => reply["result"] = v,
@@ -232,6 +279,32 @@ fn client(paths: &Paths, db: &Shared, socket: UnixStream) -> Result<()> {
         wire.send(reply)?;
     }
 }
+// A subscription owns its socket. Never hold the writer while sending.
+fn subscribe(db: &Shared, mut wire: Wire, r: &Value) -> Result<()> {
+    let session = r["params"]["session"].as_i64().context("missing session")?;
+    let mut after = r["params"]["after_seq"]
+        .as_i64()
+        .context("missing cursor")?;
+    let end = database(db)?.cursor(session)?;
+    ensure!((0..=end).contains(&after), "invalid cursor");
+    wire.0
+        .get_mut()
+        .set_write_timeout(Some(Duration::from_secs(1)))?;
+    wire.send(json!({"id":r["id"],"result":{"cursor":end}}))?;
+    loop {
+        let events = database(db)?.page(session, after, i64::MAX)?;
+        if events.is_empty() {
+            // A heartbeat also detects closed sockets on idle sessions.
+            thread::sleep(Duration::from_millis(100));
+            wire.send(json!({"session":session,"cursor":after}))?;
+        }
+        for event in events {
+            wire.send(event)?;
+            after += 1;
+        }
+    }
+}
+
 pub fn serve(paths: Paths) -> Result<()> {
     let owner = lock(&paths, "daemon.lock")?;
     owner.try_lock().context("daemon already running")?;
@@ -248,6 +321,9 @@ pub fn serve(paths: Paths) -> Result<()> {
     writer.try_lock().context("data directory in use")?;
     provider::defaults(&paths)?;
     let db = Arc::new(std::sync::Mutex::new(Log::open(&paths.data)?));
+    if env::var_os("SMIDDY_BENCH_COMMITS").is_some() {
+        bench::workspace::instrument();
+    }
     agent::recover(&db)?;
     let paths = Arc::new(paths);
     for stream in UnixListener::bind(paths.socket())?.incoming() {

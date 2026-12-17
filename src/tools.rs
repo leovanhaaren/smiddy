@@ -132,10 +132,15 @@ fn replace(path: &Path, content: &str) -> Result<()> {
     result
 }
 
-pub fn execute(cwd: &Path, name: &str, args: &Value) -> Result<(String, bool)> {
+pub fn execute(
+    cwd: &Path,
+    name: &str,
+    args: &Value,
+    cancelled: impl Fn() -> bool,
+) -> Result<(String, bool)> {
     let arg = |k: &str| args[k].as_str().expect("validated argument");
     if name == "bash" {
-        return bash(cwd, arg("command"));
+        return bash(cwd, arg("command"), cancelled);
     }
     let path = cwd.join(arg("path"));
     if name == "read" {
@@ -159,24 +164,24 @@ pub fn execute(cwd: &Path, name: &str, args: &Value) -> Result<(String, bool)> {
 // Stop waits for the worker to commit the interruption, not just for kill(2).
 struct Shell {
     stopping: bool,
-    active: bool,
+    active: usize,
 }
 static SHELL: Mutex<Shell> = Mutex::new(Shell {
     stopping: false,
-    active: false,
+    active: 0,
 });
 static FINISHED: Condvar = Condvar::new();
 pub struct Running;
 impl Drop for Running {
     fn drop(&mut self) {
-        SHELL.lock().unwrap().active = false;
+        SHELL.lock().unwrap().active -= 1;
         FINISHED.notify_all();
     }
 }
 pub fn begin() -> Result<Running> {
     let mut state = SHELL.lock().unwrap();
-    ensure!(!state.stopping && !state.active, "daemon stopping");
-    state.active = true;
+    ensure!(!state.stopping, "daemon stopping");
+    state.active += 1;
     Ok(Running)
 }
 pub fn stopping() -> bool {
@@ -185,12 +190,12 @@ pub fn stopping() -> bool {
 pub fn stop() {
     let mut state = SHELL.lock().unwrap();
     state.stopping = true;
-    while state.active {
+    while state.active > 0 {
         state = FINISHED.wait(state).unwrap();
     }
 }
 
-fn bash(cwd: &Path, command: &str) -> Result<(String, bool)> {
+fn bash(cwd: &Path, command: &str, cancelled: impl Fn() -> bool) -> Result<(String, bool)> {
     let (mut output, writer) = UnixStream::pair()?;
     output.set_nonblocking(true)?;
     let mut child = Command::new("/bin/bash")
@@ -221,7 +226,7 @@ fn bash(cwd: &Path, command: &str) -> Result<(String, bool)> {
     let result = (|| -> Result<_> {
         executing()?;
         loop {
-            if stopping() {
+            if stopping() || cancelled() {
                 return Ok(None);
             }
             if let Some(status) = child.try_wait()? {
