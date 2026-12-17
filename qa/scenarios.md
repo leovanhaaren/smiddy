@@ -6,15 +6,18 @@ Keep that home for the entire row, then run `target/release/smiddy daemon stop` 
 
 | ID | Scenario | Builds on | Last passed | Found |
 | --- | --- | --- | --- | --- |
-| Q1 | Chat survives closing the window | - | S9 f12b00a | - |
-| Q2 | Trace a streamed reply | Q1 | S8 78ba7af | - |
-| Q3 | Reschedule lunch and verify the edit | Q1, Q2 | S8 78ba7af | - |
-| Q4 | Keep a lunch draft while planning travel | Q1 | S8 78ba7af | - |
-| Q5 | Hand lunch planning to a second provider | Q1, Q4 | S9 f12b00a | - |
-| Q6 | Observe external tools and continue the conversation | Q3, Q5 | S8 78ba7af | - |
-| Q7 | Check response time against the event log | Q2, Q3 | S8 78ba7af | - |
+| Q1 | Chat survives closing the window | - | S12 c3e7195 | - |
+| Q2 | Trace a streamed reply | Q1 | S12 c3e7195 | - |
+| Q3 | Reschedule lunch and verify the edit | Q1, Q2 | S12 c3e7195 | - |
+| Q4 | Keep a lunch draft while planning travel | Q1 | S12 c3e7195 | - |
+| Q5 | Hand lunch planning to a second provider | Q1, Q4 | S12 c3e7195 | - |
+| Q6 | Observe external tools and continue the conversation | Q3, Q5 | S12 c3e7195 | - |
+| Q7 | Check response time against the event log | Q2, Q3 | S12 c3e7195 | - |
 | Q8 | smiddy adds a model picker, rebuilds and upgrades itself | Q3 | not yet (picker built and switched; version and 80-column checks open) | explabs tool-call index bug (fixed in S5); commits without being asked |
-| Q9 | Pick a model from the /model picker | Q1, Q5 | S9 f12b00a | - |
+| Q9 | Pick a model from the /model picker | Q1, Q5 | S12 c3e7195 | - |
+| Q10 | Identify an uncommitted rebuild after upgrade | Q1 | S10 7ce7159 | - |
+| Q11 | Reload an open chat without losing drafts | Q4, Q10 | S11 fd32486 | - |
+| Q12 | Keep status and quit visible in narrow windows | Q2, Q4, Q9 | S12 c3e7195 | - |
 
 ### Q1
 
@@ -121,3 +124,15 @@ Live, not yet run here. In an isolated checkout with a separately approved live 
 ### Q9
 
 Offline, fresh home and `providers.toml` with one loopback entry as in Q5 (no keys needed to list). Run `target/release/smiddy --provider sim`, type `/model` and press Enter. Expect every configured `provider:model` plus `sim` with `(current)` on sim. Move with Down, Up, j and k; Esc closes with the header unchanged and the `/model` draft kept. Clear the draft, reopen, select the loopback entry with Enter and send `Check context`; expect its reply. Reopen, pick `sim`, send `Back` and expect `Hello, world!` with history intact. Type `jk on x / ok` with the picker closed and expect it unchanged. At 80x24 expect readable picker rows.
+
+### Q10
+
+Offline, fresh clean clone without a build ID override. Run `target/release/smiddy --provider sim`, send `Check lunch build`, wait for the greeting and quit with Ctrl+C. Run `target/release/smiddy status`, append `Lunch rehearsal` to README.md without committing, then `cargo build --release` and `target/release/smiddy daemon upgrade target/release/smiddy`. Expect stderr to show the original version with short Git revision, an arrow and the same ID with `.dirty` appended. Both stdout and a new status check show the dirty version.
+
+### Q11
+
+Offline, fresh home. Copy the clean release to `target/original`, then `SMIDDY_BUILD_ID=lunch-demo cargo build --release`. Start `target/original --provider sim`, send `Lunch plan`, wait for the full greeting and type `Book patio` without submitting. In another terminal in the same clone with the same SMIDDY_HOME, run `target/original daemon upgrade target/release/smiddy`. Expect a lunch-demo notice in the idle chat. Press Ctrl+R. The notice disappears; the greeting and draft survive. Append ` today`, send and expect a second greeting.
+
+### Q12
+
+Offline, fresh home. Run `target/release/smiddy --provider sim` in an 80x24 terminal. Send `Lunch plan`, wait for `Hello, world!` and open `/model` with Enter. Cancel with Esc, clear the six-character draft and press Esc for Workspace. Press Ctrl+T for Inspector. At each view expect the finished status and complete `^C quit` hint. Return with Esc then Enter, resize to 60x20 and revisit all four views without sending again. Expect the same status, intact quit hint and conversation.
