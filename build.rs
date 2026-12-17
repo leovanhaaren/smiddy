@@ -3,7 +3,14 @@ use std::{env, path::Path, process::Command};
 fn git(args: &[&str]) -> Option<String> {
     let out = Command::new("git").args(args).output().ok()?;
     out.status.success().then_some(())?;
-    Some(String::from_utf8(out.stdout).ok()?.trim_end().to_owned())
+    Some(String::from_utf8_lossy(&out.stdout).trim_end().to_owned())
+}
+
+// A missing input makes Cargo rerun on every build.
+fn watch(path: &str) {
+    if !path.contains(['\n', '\r']) && Path::new(path).is_file() {
+        println!("cargo:rerun-if-changed={path}");
+    }
 }
 
 fn checkout() -> Option<(String, bool)> {
@@ -12,15 +19,20 @@ fn checkout() -> Option<(String, bool)> {
         return None;
     }
     let dir = git(&["rev-parse", "--git-dir"])?;
-    println!("cargo:rerun-if-changed={dir}/HEAD");
-    println!("cargo:rerun-if-changed={dir}/index");
+    watch(&format!("{dir}/HEAD"));
+    watch(&format!("{dir}/index"));
+    let common = git(&["rev-parse", "--git-common-dir"])?;
+    watch(&format!("{common}/reftable/tables.list"));
     if let Some(head) = git(&["symbolic-ref", "-q", "HEAD"]) {
-        let common = git(&["rev-parse", "--git-common-dir"])?;
-        println!("cargo:rerun-if-changed={common}/{head}");
+        watch(&format!("{common}/{head}"));
+        watch(&format!("{common}/packed-refs"));
+        // Moving a packed branch creates a loose ref without rewriting packed-refs.
+        watch(&format!("{dir}/logs/HEAD"));
     }
-    // Unstaged edits leave both HEAD and the index untouched.
+    // Unstaged edits leave both HEAD and the index untouched. Keep watching
+    // deleted tracked files so restoring one also clears the dirty marker.
     for path in git(&["ls-files", "-z"])?.split_terminator('\0') {
-        if !path.contains(['\n', '\r']) {
+        if !path.contains(['\n', '\r', '\u{fffd}']) {
             println!("cargo:rerun-if-changed={path}");
         }
     }
