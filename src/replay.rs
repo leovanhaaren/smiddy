@@ -56,7 +56,8 @@ impl Log {
                             "recorded deltas disagree with settlement"
                         );
                     }
-                    "agent_paused"
+                    "turn_cancelled"
+                    | "agent_paused"
                     | "turn_failed"
                     | "attempt_interrupted"
                     | "attempt_failed"

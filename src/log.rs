@@ -4,6 +4,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "workspace.rs"]
+mod workspace;
 pub struct Log(pub Connection);
 impl Log {
     pub fn open(data: &std::path::Path) -> Result<Self> {
@@ -12,6 +14,10 @@ impl Log {
         PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
         CREATE TABLE IF NOT EXISTS sessions(id INTEGER PRIMARY KEY);
         INSERT OR IGNORE INTO sessions VALUES(1);
+        -- S1-S3 allocated every additional session for read-only replay.
+        CREATE TABLE IF NOT EXISTS live_sessions(id INTEGER PRIMARY KEY);
+        INSERT OR IGNORE INTO live_sessions VALUES(1);
+        CREATE TABLE IF NOT EXISTS handled(session INTEGER,turn INTEGER,PRIMARY KEY(session,turn));
         CREATE TABLE IF NOT EXISTS events(
           session_id INTEGER NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL,
           turn INTEGER NOT NULL, step INTEGER NOT NULL, attempt INTEGER NOT NULL,
@@ -22,7 +28,9 @@ impl Log {
         CREATE VIEW IF NOT EXISTS session_summary AS
           SELECT session_id,max(seq) AS cursor,kind,turn,attempt FROM events GROUP BY session_id;
         ")?;
-        Ok(Self(db))
+        let log = Self(db);
+        log.rebuild()?;
+        Ok(log)
     }
     pub fn blob(&self, text: &str) -> Result<String> {
         let id = format!("{:x}", Sha256::digest(text));
@@ -39,9 +47,6 @@ impl Log {
             |r| r.get(0),
         )?)
     }
-    pub fn append(&self, turn: i64, attempt: i64, kind: &str, payload: Value) -> Result<()> {
-        self.record(1, (turn, 1, attempt), None, kind, payload)
-    }
     pub fn record(
         &self,
         session: i64,
@@ -50,6 +55,7 @@ impl Log {
         kind: &str,
         payload: Value,
     ) -> Result<()> {
+        let ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros() as i64;
         let raw = payload.to_string();
         let data = if raw.len() > 128 * 1024 {
             json!({"blob_id":self.blob(&raw)?}).to_string()
@@ -57,8 +63,8 @@ impl Log {
             raw
         };
         self.0.execute("INSERT INTO events SELECT ?1,coalesce(max(seq),0)+1,?2,?3,?4,?5,?6,?7,?8 FROM events WHERE session_id=?1",
-            params![session,kind,turn,step,attempt,call_id,SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros() as i64,data])?;
-        Ok(())
+            params![session,kind,turn,step,attempt,call_id,ts,data])?;
+        self.project(session, turn, ts, kind, &payload)
     }
     pub fn cursor(&self, session: i64) -> Result<i64> {
         self.0.query_row("SELECT coalesce((SELECT max(seq) FROM events WHERE session_id=?1),0) FROM sessions WHERE id=?1",[session],|row| row.get(0)).optional()?.context("unknown session")
@@ -82,18 +88,18 @@ impl Log {
         }
         Ok(events)
     }
-    pub fn next(&self, after: i64) -> Result<Value> {
+    pub fn next(&self, session: i64, after: i64) -> Result<Value> {
         Ok(self
-            .page(1, after, after.saturating_add(1))?
+            .page(session, after, after.saturating_add(1))?
             .pop()
             .unwrap_or(Value::Null))
     }
-    pub fn head(&self) -> Result<(i64, i64, String, i64)> {
+    pub fn head(&self, session: i64) -> Result<(i64, i64, String, i64)> {
         Ok(self
             .0
             .query_row(
-                "SELECT turn,attempt,kind,cursor FROM session_summary WHERE session_id=1",
-                [],
+                "SELECT turn,attempt,kind,seq FROM events WHERE session_id=? ORDER BY seq DESC LIMIT 1",
+                [session],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?
@@ -111,14 +117,14 @@ impl Log {
             Ok(e)
         })
     }
-    pub fn context(&self) -> Result<Vec<i64>> {
+    pub fn context(&self, session: i64) -> Result<Vec<i64>> {
         Ok(self
             .0
             .prepare(
-                "SELECT seq FROM events WHERE session_id=1 AND (kind IN ('user','attempt_settled')
+                "SELECT seq FROM events WHERE session_id=? AND (kind IN ('user','attempt_settled')
                  OR (kind='tool_finished' AND (json_extract(payload,'$.name') IS NOT NULL OR json_extract(payload,'$.blob_id') IS NOT NULL))) ORDER BY seq",
             )?
-            .query_map([], |r| r.get(0))?
+            .query_map([session], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
 }

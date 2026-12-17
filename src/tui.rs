@@ -1,4 +1,5 @@
 use super::*;
+mod workspace;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame,
@@ -12,6 +13,7 @@ use std::io::{self, IsTerminal};
 struct View {
     inspector: inspector::Inspector,
     session: i64,
+    read_only: bool,
     turn_starts: Vec<usize>,
     anchor: Option<usize>,
     history: String,
@@ -27,17 +29,7 @@ struct View {
     turn: i64,
 }
 impl View {
-    fn draw(&self, f: &mut Frame) {
-        if self.inspector.active() {
-            self.inspector.draw(f, self.session);
-            return;
-        }
-        let [body, bar, input] = Layout::vertical([
-            Constraint::Fill(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
-        .areas(f.area());
+    fn conversation(&self, f: &mut Frame, body: ratatui::layout::Rect) {
         let end = self
             .anchor
             .and_then(|k| self.turn_starts.get(k + 1))
@@ -64,26 +56,6 @@ impl View {
             .line_count(body.width)
             .saturating_sub(body.height as usize);
         f.render_widget(p.scroll((scroll as u16, 0)), body);
-        f.render_widget(
-            Paragraph::new(if self.error.is_empty() {
-                let action = if self.session == 1 {
-                    "Enter send"
-                } else {
-                    "read only"
-                };
-                let turn = self.anchor.map_or(self.turn, |k| k as i64 + 1);
-                format!(
-                    "{action}  Ctrl+O tools  Ctrl+T Inspector  ↑↓ turn {turn}  Ctrl+C quit  Session {}",
-                    self.session
-                )
-            } else {
-                self.error.clone()
-            }),
-            bar,
-        );
-        let draft = Paragraph::new(format!("> {}▏", self.input));
-        let offset = draft.line_width().saturating_sub(input.width as usize);
-        f.render_widget(draft.scroll((0, offset as u16)), input);
     }
     fn sync(&mut self, wire: &mut Wire) -> Result<bool> {
         let before = self.cursor;
@@ -95,7 +67,10 @@ impl View {
             let events = wire.page(self.session, self.cursor, end)?;
             ensure!(!events.is_empty(), "event gap");
             for mut e in events {
-                ensure!(e["seq"] == self.cursor + 1, "event gap");
+                ensure!(
+                    e["session"] == self.session && e["seq"] == self.cursor + 1,
+                    "event gap"
+                );
                 if matches!(
                     e["event"].as_str(),
                     Some(
@@ -137,6 +112,7 @@ impl View {
                             let suffix = if args.len() > short.len() { "…" } else { "" };
                             format!("  {} {short}{suffix}\n", p["name"].as_str().unwrap_or("?"))
                         } else if p["attention"] == true {
+                            self.step_failed = true;
                             self.history
                                 .push_str("attention: interrupted: outcome unknown\n");
                             String::new()
@@ -172,7 +148,8 @@ impl View {
                         };
                         self.details.push((self.history.len(), line));
                     }
-                    "attempt_settled" | "attempt_failed" | "turn_failed" | "agent_paused" => {
+                    "attempt_settled" | "attempt_failed" | "turn_failed" | "agent_paused"
+                    | "turn_cancelled" => {
                         self.error.clear();
                         self.running = p["calls"].is_array();
                         self.busy = self.running;
@@ -191,9 +168,18 @@ impl View {
                                 .filter_map(|c| c["name"].as_str())
                                 .collect::<Vec<_>>()
                                 .join(", ");
-                            self.history.push_str(&format!("tools: {names}\n"));
+                            let summary = if calls.len() == 1 {
+                                format!("tools: {names}")
+                            } else {
+                                format!("ran {} tools", calls.len())
+                            };
+                            self.history.push_str(&format!("{summary}\n"));
+                            if calls.len() > 1 {
+                                self.details
+                                    .push((self.history.len(), format!("tools: {names}\n")));
+                            }
                         }
-                        if e["event"] != "attempt_settled" {
+                        if e["event"] != "attempt_settled" && e["event"] != "turn_cancelled" {
                             self.error = text.into()
                         }
                     }
@@ -212,24 +198,31 @@ struct Client<'a> {
     wire: Wire,
     provider: Option<&'a str>,
     view: View,
+    cached: std::collections::HashMap<i64, View>,
+    workspace: bool,
+    rows: Vec<Value>,
+    filtering: bool,
+    filter: String,
+    notice: String,
+    pending: Value,
 }
 fn disconnected(e: &anyhow::Error) -> bool {
     e.is::<io::Error>() || e.to_string().starts_with("socket closed")
 }
 impl Client<'_> {
     fn refresh(&mut self) -> Result<bool> {
-        match self.view.sync(&mut self.wire) {
+        match self.sync() {
             Ok(changed) => Ok(changed),
             Err(e) if !disconnected(&e) => Err(e),
             Err(_) => {
                 self.wire = daemon::reconnect(&self.paths)?;
-                self.view.sync(&mut self.wire)?;
+                self.sync()?;
                 Ok(true)
             }
         }
     }
     fn send(&mut self) -> Result<i64> {
-        ensure!(self.view.session == 1, "replay sessions are read only");
+        ensure!(!self.view.read_only, "replay sessions are read only");
         self.view.anchor = None;
         use std::time::{SystemTime, UNIX_EPOCH};
         let id = format!(
@@ -237,7 +230,7 @@ impl Client<'_> {
             std::process::id(),
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
         );
-        let p = json!({"text":self.view.input,"provider":self.provider,"request_id":id,"cwd":env::current_dir()?});
+        let p = json!({"session":self.view.session,"text":self.view.input,"provider":self.provider,"request_id":id,"cwd":env::current_dir()?});
         let r = self.wire.call("submit", p.clone()).or_else(|e| {
             if !disconnected(&e) {
                 return Err(e);
@@ -250,21 +243,36 @@ impl Client<'_> {
         r["turn"].as_i64().context("missing turn")
     }
     fn key(&mut self, k: event::KeyEvent) {
+        self.notice.clear();
+        if let Err(e) = self.command(k) {
+            self.notice = e.to_string();
+        }
+    }
+    fn command(&mut self, k: event::KeyEvent) -> Result<()> {
         if k.code == KeyCode::Char('t') && k.modifiers.contains(KeyModifiers::CONTROL) {
-            self.view.inspector.open(self.view.anchor);
-            return;
+            if !self.workspace || self.selected().is_some() {
+                self.view.inspector.open(self.view.anchor);
+            }
+            return Ok(());
         }
         if self.view.inspector.active() {
-            return self
-                .view
+            self.view
                 .inspector
                 .key(k.code, &mut self.wire, self.view.session);
+            return Ok(());
         }
         if k.code == KeyCode::Char('o') && k.modifiers.contains(KeyModifiers::CONTROL) {
             self.view.expanded = !self.view.expanded;
-            return;
+            return Ok(());
+        }
+        if self.workspace {
+            return self.navigate(k);
         }
         match k.code {
+            KeyCode::Esc => {
+                self.workspace = true;
+                self.refresh()?;
+            }
             KeyCode::Up => {
                 let current = self
                     .view
@@ -285,20 +293,21 @@ impl Client<'_> {
                 if !k
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                    && self.view.session == 1 =>
+                    && !self.view.read_only =>
             {
                 self.view.input.push(c)
             }
             KeyCode::Backspace => {
                 self.view.input.pop();
             }
-            KeyCode::Enter if self.view.session == 1 => {
+            KeyCode::Enter if !self.view.read_only => {
                 if let Err(e) = self.send() {
                     self.view.error = e.to_string()
                 }
             }
             _ => {}
         }
+        Ok(())
     }
     fn interactive(&mut self) -> Result<()> {
         let mut terminal = ratatui::init();
@@ -306,7 +315,7 @@ impl Client<'_> {
             let mut dirty = true;
             loop {
                 if self.refresh()? || dirty {
-                    terminal.draw(|f| self.view.draw(f))?;
+                    terminal.draw(|f| self.draw(f))?;
                     dirty = false;
                 }
                 if !event::poll(Duration::from_millis(40))? {
@@ -329,8 +338,9 @@ impl Client<'_> {
     }
     fn pipe(&mut self) -> Result<()> {
         let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 24))?;
-        let mut draw = |view: &View| -> Result<()> {
-            terminal.draw(|f| view.draw(f))?;
+        let keys = env::var_os("SMIDDY_KEYS").is_some();
+        let mut draw = |client: &Self, key: bool| -> Result<()> {
+            terminal.draw(|f| client.draw(f))?;
             for row in terminal.backend().buffer().content.chunks(80) {
                 let mut line = String::new();
                 let mut column = 0;
@@ -344,11 +354,14 @@ impl Client<'_> {
                     println!("{}", line.trim_end())
                 }
             }
-            println!("-- frame {} --", view.cursor);
+            if keys && key {
+                println!("-- key --");
+            }
+            println!("-- frame {} --", client.view.cursor);
             io::stdout().flush()?;
             Ok(())
         };
-        draw(&self.view)?;
+        draw(self, false)?;
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
             for line in io::stdin().lock().lines() {
@@ -363,7 +376,7 @@ impl Client<'_> {
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if self.refresh()? {
-                        draw(&self.view)?
+                        draw(self, false)?
                     }
                     continue;
                 }
@@ -387,16 +400,21 @@ impl Client<'_> {
                 "\x1b[5~" => Some(KeyCode::PageUp.into()),
                 "\x1b[6~" => Some(KeyCode::PageDown.into()),
                 "\x1b" => Some(KeyCode::Esc.into()),
+                "" if keys => Some(KeyCode::Enter.into()),
+                "\x7f" if keys => Some(KeyCode::Backspace.into()),
+                _ if keys && line.chars().count() == 1 => {
+                    Some(KeyCode::Char(line.chars().next().unwrap()).into())
+                }
                 _ => None,
             };
             if let Some(k) = key {
                 self.refresh()?;
                 self.key(k);
-                draw(&self.view)?;
+                draw(self, true)?;
                 continue;
             }
             ensure!(
-                !self.view.inspector.active(),
+                !keys && !self.workspace && !self.view.inspector.active(),
                 "close Inspector before sending"
             );
             self.view.input = line;
@@ -404,7 +422,7 @@ impl Client<'_> {
             loop {
                 if self.refresh()? {
                     ensure!(self.view.error.is_empty(), "{}", self.view.error);
-                    draw(&self.view)?
+                    draw(self, false)?
                 }
                 if self.view.turn >= turn && !self.view.busy {
                     break;
@@ -420,13 +438,21 @@ pub fn run(paths: Paths, provider: Option<&str>, session: i64) -> Result<()> {
     if env::var_os("SMIDDY_BENCH_READY").is_some() {
         println!("ready {}", wire.call("hello", json!({}))?["pid"]);
     }
-    wire.call("attach", json!({}))?;
+    let state = wire.call("attach", json!({"session":session}))?;
     let mut client = Client {
         paths,
         wire,
         provider,
+        cached: Default::default(),
+        workspace: false,
+        rows: Vec::new(),
+        filtering: false,
+        filter: String::new(),
+        notice: String::new(),
+        pending: Value::Null,
         view: View {
             session,
+            read_only: state["live"] == false,
             ..View::default()
         },
     };

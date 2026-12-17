@@ -78,6 +78,7 @@ impl Inspector {
         let outcome = match kind {
             "attempt_settled" => Some("settled"),
             "attempt_failed" => Some("failed"),
+            "turn_cancelled" => Some("cancelled"),
             "attempt_interrupted" => Some("interrupted"),
             "attempt_started" => Some("streaming"),
             _ => None,

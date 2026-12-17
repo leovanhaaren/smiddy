@@ -1,5 +1,6 @@
 use super::*;
 mod inspector;
+pub mod workspace;
 use sha2::{Digest, Sha256};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -217,10 +218,13 @@ pub fn run(args: &[String]) -> Result<()> {
     {
         ["startup", "--provider", "sim", "--json"] => startup(),
         ["inspector", "--events", counts, "--json"] => inspector::run(counts),
+        ["workspace", "--streams", streams, "--idle", idle, "--json"] => {
+            workspace::run(streams, idle.parse()?)
+        }
         ["compare", a, b] => compare(a, b),
         _ => {
             bail!(
-                "usage: smiddy bench startup --provider sim --json | bench inspector --events 10000,100000 --json | bench compare a.json b.json"
+                "usage: smiddy bench startup --provider sim --json | bench inspector --events 10000,100000 --json | bench workspace --streams 1,2,4,8,16,32 --idle 200 --json | bench compare a.json b.json"
             )
         }
     }
