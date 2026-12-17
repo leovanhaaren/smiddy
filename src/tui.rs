@@ -10,6 +10,10 @@ use std::io::{self, IsTerminal};
 
 #[derive(Default)]
 struct View {
+    inspector: inspector::Inspector,
+    session: i64,
+    turn_starts: Vec<usize>,
+    anchor: Option<usize>,
     history: String,
     partial: String,
     input: String,
@@ -20,14 +24,23 @@ struct View {
 }
 impl View {
     fn draw(&self, f: &mut Frame) {
+        if self.inspector.active() {
+            self.inspector.draw(f, self.session);
+            return;
+        }
         let [body, bar, input] = Layout::vertical([
             Constraint::Fill(1),
             Constraint::Length(1),
             Constraint::Length(1),
         ])
         .areas(f.area());
-        let mut content = self.history.clone();
-        if self.busy {
+        let end = self
+            .anchor
+            .and_then(|k| self.turn_starts.get(k + 1))
+            .copied()
+            .unwrap_or(self.history.len());
+        let mut content = self.history[..end].to_owned();
+        if self.busy && end == self.history.len() {
             content.push_str(&format!("smiddy: {}…", self.partial))
         }
         let p = Paragraph::new(content).wrap(Wrap { trim: false });
@@ -37,9 +50,18 @@ impl View {
         f.render_widget(p.scroll((scroll as u16, 0)), body);
         f.render_widget(
             Paragraph::new(if self.error.is_empty() {
-                "Enter send   Ctrl+C quit"
+                let action = if self.session == 1 {
+                    "Enter send"
+                } else {
+                    "read only"
+                };
+                let turn = self.anchor.map_or(self.turn, |k| k as i64 + 1);
+                format!(
+                    "{action}   Ctrl+T Inspector   ↑↓ turn {turn}   Ctrl+C quit   Session {}",
+                    self.session
+                )
             } else {
-                &self.error
+                self.error.clone()
             }),
             bar,
         );
@@ -49,56 +71,56 @@ impl View {
     }
     fn sync(&mut self, wire: &mut Wire) -> Result<bool> {
         let before = self.cursor;
-        loop {
-            let mut e = wire.call("events", json!({"after_seq":self.cursor}))?;
-            if e.is_null() {
-                return Ok(before != self.cursor);
-            }
-            ensure!(e["seq"] == self.cursor + 1, "event gap");
-            if let Some(id) = e["payload"]["blob_id"].as_str() {
-                let mut raw = String::new();
-                let mut offset = 0;
-                loop {
-                    let r = wire.call("blob", json!({"id":id,"offset":offset}))?;
-                    let part = r["part"].as_str().context("missing blob")?;
-                    raw.push_str(part);
-                    offset += part.chars().count();
-                    if r["total"] == offset {
-                        break;
+        let end = wire
+            .call("cursor", json!({"session":self.session}))?
+            .as_i64()
+            .context("missing cursor")?;
+        while self.cursor < end {
+            let events = wire.page(self.session, self.cursor, end)?;
+            ensure!(!events.is_empty(), "event gap");
+            for mut e in events {
+                ensure!(e["seq"] == self.cursor + 1, "event gap");
+                if matches!(
+                    e["event"].as_str(),
+                    Some("user" | "attempt_settled" | "attempt_failed" | "chunk_batch")
+                ) {
+                    wire.expand(&mut e)?;
+                }
+                self.inspector.append(&e)?;
+                let p = &e["payload"];
+                let text = p["text"].as_str().unwrap_or_default();
+                match e["event"].as_str().unwrap_or_default() {
+                    "user" => {
+                        self.turn_starts.push(self.history.len());
+                        self.history.push_str(&format!("you: {text}\n"));
                     }
-                    ensure!(!part.is_empty(), "truncated blob");
-                }
-                e["payload"] = serde_json::from_str(&raw)?;
-            }
-            let p = &e["payload"];
-            let text = p["text"].as_str().unwrap_or_default();
-            match e["event"].as_str().unwrap_or_default() {
-                "user" => self.history.push_str(&format!("you: {text}\n")),
-                "attempt_started" => {
-                    self.busy = true;
-                    self.partial.clear()
-                }
-                "chunk_batch" => {
-                    for d in p["deltas"].as_array().context("missing deltas")? {
-                        if d["kind"] == "text" {
-                            self.partial
-                                .push_str(d["text"].as_str().unwrap_or_default())
+                    "attempt_started" => {
+                        self.busy = true;
+                        self.partial.clear()
+                    }
+                    "chunk_batch" => {
+                        for d in p["deltas"].as_array().context("missing deltas")? {
+                            if d["kind"] == "text" {
+                                self.partial
+                                    .push_str(d["text"].as_str().unwrap_or_default())
+                            }
                         }
                     }
-                }
-                "attempt_settled" | "attempt_failed" => {
-                    self.busy = false;
-                    self.error.clear();
-                    self.history.push_str(&format!("smiddy: {text}\n"));
-                    if e["event"] == "attempt_failed" {
-                        self.error = text.into()
+                    "attempt_settled" | "attempt_failed" => {
+                        self.busy = false;
+                        self.error.clear();
+                        self.history.push_str(&format!("smiddy: {text}\n"));
+                        if e["event"] == "attempt_failed" {
+                            self.error = text.into()
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
+                self.cursor += 1;
+                self.turn = e["turn"].as_i64().context("missing turn")?;
             }
-            self.cursor += 1;
-            self.turn = e["turn"].as_i64().context("missing turn")?;
         }
+        Ok(before != self.cursor)
     }
 }
 
@@ -124,6 +146,8 @@ impl Client<'_> {
         }
     }
     fn send(&mut self) -> Result<i64> {
+        ensure!(self.view.session == 1, "replay sessions are read only");
+        self.view.anchor = None;
         use std::time::{SystemTime, UNIX_EPOCH};
         let id = format!(
             "{}-{}",
@@ -142,6 +166,53 @@ impl Client<'_> {
         self.view.error.clear();
         r["turn"].as_i64().context("missing turn")
     }
+    fn key(&mut self, k: event::KeyEvent) {
+        if k.code == KeyCode::Char('t') && k.modifiers.contains(KeyModifiers::CONTROL) {
+            self.view.inspector.open(self.view.anchor);
+            return;
+        }
+        if self.view.inspector.active() {
+            return self
+                .view
+                .inspector
+                .key(k.code, &mut self.wire, self.view.session);
+        }
+        match k.code {
+            KeyCode::Up => {
+                let current = self
+                    .view
+                    .anchor
+                    .unwrap_or(self.view.turn_starts.len().saturating_sub(1));
+                if current > 0 {
+                    self.view.anchor = Some(current - 1)
+                }
+            }
+            KeyCode::Down => {
+                self.view.anchor = self
+                    .view
+                    .anchor
+                    .map(|i| i + 1)
+                    .filter(|i| i + 1 < self.view.turn_starts.len());
+            }
+            KeyCode::Char(c)
+                if !k
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && self.view.session == 1 =>
+            {
+                self.view.input.push(c)
+            }
+            KeyCode::Backspace => {
+                self.view.input.pop();
+            }
+            KeyCode::Enter if self.view.session == 1 => {
+                if let Err(e) = self.send() {
+                    self.view.error = e.to_string()
+                }
+            }
+            _ => {}
+        }
+    }
     fn interactive(&mut self) -> Result<()> {
         let mut terminal = ratatui::init();
         let result = (|| {
@@ -158,25 +229,10 @@ impl Client<'_> {
                 if let Event::Key(k) = event::read()?
                     && k.kind != KeyEventKind::Release
                 {
-                    match k.code {
-                        KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => break,
-                        KeyCode::Char(c)
-                            if !k
-                                .modifiers
-                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                        {
-                            self.view.input.push(c)
-                        }
-                        KeyCode::Backspace => {
-                            self.view.input.pop();
-                        }
-                        KeyCode::Enter => {
-                            if let Err(e) = self.send() {
-                                self.view.error = e.to_string()
-                            }
-                        }
-                        _ => {}
+                    if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
+                        break;
                     }
+                    self.key(k);
                 }
             }
             Ok(())
@@ -215,7 +271,7 @@ impl Client<'_> {
             }
         });
         loop {
-            self.view.input = match rx.recv_timeout(Duration::from_millis(40)) {
+            let line = match rx.recv_timeout(Duration::from_millis(40)) {
                 Ok(line) => line?,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -225,6 +281,34 @@ impl Client<'_> {
                     continue;
                 }
             };
+            // Single terminal key sequences on their own line exercise the
+            // interactive navigation path on the pipe's TestBackend.
+            let key = match line.as_str() {
+                "\x14" => Some(event::KeyEvent::new(
+                    KeyCode::Char('t'),
+                    KeyModifiers::CONTROL,
+                )),
+                "\x1b[A" => Some(KeyCode::Up.into()),
+                "\x1b[B" => Some(KeyCode::Down.into()),
+                "\x1b[C" => Some(KeyCode::Right.into()),
+                "\x1b[D" => Some(KeyCode::Left.into()),
+                "\x1b[F" => Some(KeyCode::End.into()),
+                "\x1b[5~" => Some(KeyCode::PageUp.into()),
+                "\x1b[6~" => Some(KeyCode::PageDown.into()),
+                "\x1b" => Some(KeyCode::Esc.into()),
+                _ => None,
+            };
+            if let Some(k) = key {
+                self.refresh()?;
+                self.key(k);
+                draw(&self.view)?;
+                continue;
+            }
+            ensure!(
+                !self.view.inspector.active(),
+                "close Inspector before sending"
+            );
+            self.view.input = line;
             let turn = self.send()?;
             loop {
                 if self.refresh()? {
@@ -240,7 +324,7 @@ impl Client<'_> {
         Ok(())
     }
 }
-pub fn run(paths: Paths, provider: Option<&str>) -> Result<()> {
+pub fn run(paths: Paths, provider: Option<&str>, session: i64) -> Result<()> {
     let mut wire = daemon::attach(&paths)?;
     if env::var_os("SMIDDY_BENCH_READY").is_some() {
         println!("ready {}", wire.call("hello", json!({}))?["pid"]);
@@ -250,7 +334,10 @@ pub fn run(paths: Paths, provider: Option<&str>) -> Result<()> {
         paths,
         wire,
         provider,
-        view: View::default(),
+        view: View {
+            session,
+            ..View::default()
+        },
     };
     client.refresh()?;
     if io::stdin().is_terminal() && io::stdout().is_terminal() {

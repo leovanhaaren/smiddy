@@ -100,6 +100,13 @@ impl Home {
         self.http_response(false)
     }
     pub fn http_response(&self, unauthorized: bool) -> thread::JoinHandle<TcpListener> {
+        self.capture_http(unauthorized, |_| {})
+    }
+    pub fn capture_http(
+        &self,
+        unauthorized: bool,
+        capture: impl FnOnce(Value) + Send + 'static,
+    ) -> thread::JoinHandle<TcpListener> {
         use std::io::Read;
         self.status();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -136,6 +143,7 @@ impl Home {
             let body: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(body["stream"], true);
             assert_eq!(body["messages"][1]["content"], "hello");
+            capture(body);
             if unauthorized {
                 write!(
                     socket,
