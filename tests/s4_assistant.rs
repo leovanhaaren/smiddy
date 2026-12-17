@@ -5,6 +5,31 @@ mod native;
 mod workspace;
 use serde_json::json;
 #[test]
+fn closing_frame_reader_during_stream_does_not_panic() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::Stdio,
+    };
+    let h = common::Home::new();
+    let mut child = h
+        .cmd()
+        .args(["--provider", "sim"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert!(
+        lines
+            .by_ref()
+            .any(|line| line.unwrap().starts_with("-- frame "))
+    );
+    drop(lines);
+    writeln!(child.stdin.take().unwrap(), "stream").unwrap();
+    assert!(child.wait().unwrap().success());
+    h.wait("attempt_settled");
+}
+#[test]
 fn one_line_until_expanded() {
     let h = common::Home::new();
     let mut ui = workspace::Ui::new(&h);

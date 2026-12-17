@@ -6,6 +6,24 @@ mod workspace;
 use serde_json::json;
 use workspace::*;
 #[test]
+fn followup_acknowledges_visible_question() {
+    let h = common::Home::new();
+    let mut ui = Ui::new(&h);
+    native::script(
+        &h,
+        json!([{"choices":[{"delta":{"content":"Which file?"}}]}]),
+    );
+    submit(&h, 1, "ask");
+    native::until(|| state(&h, 1)["kind"] == "attempt_settled");
+    response(&h, "thanks", 0);
+    assert!(ui.type_in("sample").contains("needs input"));
+    ui.key(ENTER);
+    native::until(|| state(&h, 1)["kind"] == "attempt_settled" && state(&h, 1)["turn"] == 2);
+    ui.key(ESC);
+    ui.expect("o", "turn 2: finished");
+    ui.expect("o", "No pending attention");
+}
+#[test]
 fn earlier_outcomes_remain_reachable_after_a_second_turn() {
     let h = common::Home::new();
     h.status();

@@ -16,6 +16,9 @@ struct View {
     read_only: bool,
     turn_starts: Vec<usize>,
     anchor: Option<usize>,
+    top: Option<usize>,
+    bottom: usize,
+    page: usize,
     history: String,
     expanded: bool,
     details: Vec<(usize, String)>,
@@ -29,7 +32,7 @@ struct View {
     turn: i64,
 }
 impl View {
-    fn conversation(&self, f: &mut Frame, body: ratatui::layout::Rect) {
+    fn conversation(&mut self, f: &mut Frame, body: ratatui::layout::Rect) {
         let end = self
             .anchor
             .and_then(|k| self.turn_starts.get(k + 1))
@@ -52,10 +55,15 @@ impl View {
             content.push_str(&format!("smiddy: {}…", self.partial))
         }
         let p = Paragraph::new(content).wrap(Wrap { trim: false });
-        let scroll = p
+        self.bottom = p
             .line_count(body.width)
             .saturating_sub(body.height as usize);
-        f.render_widget(p.scroll((scroll as u16, 0)), body);
+        self.page = usize::from(body.height.saturating_sub(1).max(1));
+        let scroll = self.top.unwrap_or(self.bottom).min(self.bottom);
+        f.render_widget(
+            p.scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0)),
+            body,
+        );
     }
     fn sync(&mut self, wire: &mut Wire) -> Result<bool> {
         let before = self.cursor;
@@ -223,14 +231,13 @@ impl Client<'_> {
     }
     fn send(&mut self) -> Result<i64> {
         ensure!(!self.view.read_only, "replay sessions are read only");
-        self.view.anchor = None;
         use std::time::{SystemTime, UNIX_EPOCH};
         let id = format!(
             "{}-{}",
             std::process::id(),
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
         );
-        let p = json!({"session":self.view.session,"text":self.view.input,"provider":self.provider,"request_id":id,"cwd":env::current_dir()?});
+        let p = json!({"session":self.view.session,"seen_turn":self.view.anchor.map_or(self.view.turn,|i|i as i64+1),"text":self.view.input,"provider":self.provider,"request_id":id,"cwd":env::current_dir()?});
         let r = self.wire.call("submit", p.clone()).or_else(|e| {
             if !disconnected(&e) {
                 return Err(e);
@@ -239,6 +246,8 @@ impl Client<'_> {
             self.wire.call("submit", p)
         })?;
         self.view.input.clear();
+        self.view.anchor = None;
+        self.view.top = None;
         self.view.error.clear();
         r["turn"].as_i64().context("missing turn")
     }
@@ -265,6 +274,16 @@ impl Client<'_> {
             self.view.expanded = !self.view.expanded;
             return Ok(());
         }
+        if matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) {
+            let v = &mut self.view;
+            let top = v.top.unwrap_or(v.bottom).min(v.bottom);
+            v.top = if k.code == KeyCode::PageUp {
+                Some(top.saturating_sub(v.page))
+            } else {
+                Some(top.saturating_add(v.page)).filter(|&t| t < v.bottom)
+            };
+            return Ok(());
+        }
         if self.workspace {
             return self.navigate(k);
         }
@@ -274,6 +293,7 @@ impl Client<'_> {
                 self.refresh()?;
             }
             KeyCode::Up => {
+                self.view.top = None;
                 let current = self
                     .view
                     .anchor
@@ -283,6 +303,7 @@ impl Client<'_> {
                 }
             }
             KeyCode::Down => {
+                self.view.top = None;
                 self.view.anchor = self
                     .view
                     .anchor
@@ -339,7 +360,8 @@ impl Client<'_> {
     fn pipe(&mut self) -> Result<()> {
         let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 24))?;
         let keys = env::var_os("SMIDDY_KEYS").is_some();
-        let mut draw = |client: &Self, key: bool| -> Result<()> {
+        let mut draw = |client: &mut Self, key: bool| -> Result<bool> {
+            let mut output = String::new();
             terminal.draw(|f| client.draw(f))?;
             for row in terminal.backend().buffer().content.chunks(80) {
                 let mut line = String::new();
@@ -351,17 +373,19 @@ impl Client<'_> {
                     }
                 }
                 if !line.trim().is_empty() {
-                    println!("{}", line.trim_end())
+                    output.push_str(line.trim_end());
+                    output.push('\n');
                 }
             }
             if keys && key {
-                println!("-- key --");
+                output.push_str("-- key --\n");
             }
-            println!("-- frame {} --", client.view.cursor);
-            io::stdout().flush()?;
-            Ok(())
+            output.push_str(&format!("-- frame {} --\n", client.view.cursor));
+            print_frame(&output)
         };
-        draw(self, false)?;
+        if !draw(self, false)? {
+            return Ok(());
+        }
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
             for line in io::stdin().lock().lines() {
@@ -375,8 +399,8 @@ impl Client<'_> {
                 Ok(line) => line?,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if self.refresh()? {
-                        draw(self, false)?
+                    if self.refresh()? && !draw(self, false)? {
+                        return Ok(());
                     }
                     continue;
                 }
@@ -410,11 +434,14 @@ impl Client<'_> {
             if let Some(k) = key {
                 self.refresh()?;
                 self.key(k);
-                draw(self, true)?;
+                if !draw(self, true)? {
+                    return Ok(());
+                }
                 continue;
             }
+            ensure!(!keys, "expected one terminal key per line");
             ensure!(
-                !keys && !self.workspace && !self.view.inspector.active(),
+                !self.workspace && !self.view.inspector.active(),
                 "close Inspector before sending"
             );
             self.view.input = line;
@@ -422,7 +449,9 @@ impl Client<'_> {
             loop {
                 if self.refresh()? {
                     ensure!(self.view.error.is_empty(), "{}", self.view.error);
-                    draw(self, false)?
+                    if !draw(self, false)? {
+                        return Ok(());
+                    }
                 }
                 if self.view.turn >= turn && !self.view.busy {
                     break;
@@ -433,10 +462,23 @@ impl Client<'_> {
         Ok(())
     }
 }
+fn print_frame(text: &str) -> Result<bool> {
+    let mut out = io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|_| out.flush()) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
 pub fn run(paths: Paths, provider: Option<&str>, session: i64) -> Result<()> {
     let mut wire = daemon::attach(&paths)?;
-    if env::var_os("SMIDDY_BENCH_READY").is_some() {
-        println!("ready {}", wire.call("hello", json!({}))?["pid"]);
+    if env::var_os("SMIDDY_BENCH_READY").is_some()
+        && !print_frame(&format!(
+            "ready {}\n",
+            wire.call("hello", json!({}))?["pid"]
+        ))?
+    {
+        return Ok(());
     }
     let state = wire.call("attach", json!({"session":session}))?;
     let mut client = Client {

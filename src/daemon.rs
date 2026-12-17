@@ -130,15 +130,16 @@ fn submit(paths: &Paths, db: &Shared, session: i64, p: &Value) -> Result<i64> {
         .as_str()
         .filter(|s| !s.is_empty() && s.len() <= 128)
         .context("invalid request_id")?;
-    if let Some(existing) = log
+    if let Some((owner,existing)) = log
         .0
         .query_row(
-            "SELECT turn FROM events WHERE session_id=? AND kind='user' AND json_extract(payload,'$.request_id')=?",
-            (session,id),
-            |r| r.get(0),
+            "SELECT session_id,turn FROM events WHERE kind='user' AND json_extract(payload,'$.request_id')=?",
+            [id],
+            |r| Ok((r.get::<_,i64>(0)?,r.get(1)?)),
         )
         .optional()?
     {
+        ensure!(owner==session,"request_id belongs to another session");
         return Ok(existing);
     }
     let (last, _, kind, _) = log.head(session)?;
@@ -166,6 +167,9 @@ fn submit(paths: &Paths, db: &Shared, session: i64, p: &Value) -> Result<i64> {
     }
     let turn = last + 1;
     let tx = log.0.unchecked_transaction()?;
+    if p["seen_turn"] == last && !log.uncertain(session)? {
+        log.handle(session, last)?;
+    }
     log.record(
         session,
         (turn, 1, 1),

@@ -21,8 +21,9 @@ Scripted calls execute real tools. In contrast, `smiddy replay --session 1 --pro
 - Start in Assistant. Enter sends, up/down moves between turns and Esc opens Workspace.
   There, j/k or up/down selects a session, Enter returns to its composer, n creates a session,
   / filters by number, prompt, status or outcome (Enter applies, Esc clears), and x stops the selected turn.
-  Drafts and turn positions last until this client exits. Replay sessions are read only.
+  PgUp/PgDn scroll long replies. Drafts and positions last until this client exits. Replay sessions are read only.
 - A dot marks pending attention. In Workspace, o opens and acknowledges the oldest item across sessions, even outside a filter.
+  Sending a follow-up acknowledges the latest visible outcome unless the session still has uncertain effects.
   Each turn gets one item: uncertain effects take priority over a later reply, then failure or a final answer.
   A reply ending in a question mark or cut off at the length limit is labeled "needs input".
   A stopped turn has no notification unless an effect is uncertain.

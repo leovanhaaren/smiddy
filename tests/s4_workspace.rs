@@ -7,6 +7,24 @@ use serde_json::json;
 use workspace::*;
 
 #[test]
+fn bad_intent_does_not_prevent_another_session_from_resuming() {
+    let h = common::Home::new();
+    h.status();
+    h.rpc("create", json!({}));
+    submit(&h, 2, "recover");
+    h.cmd().args(["daemon", "stop"]).status().unwrap();
+    let db = rusqlite::Connection::open(h.db()).unwrap();
+    db.execute(
+        "INSERT INTO events VALUES(1,1,'attempt_started',1,1,1,NULL,0,'{}')",
+        [],
+    )
+    .unwrap();
+    h.status();
+    assert_eq!(state(&h, 1)["kind"], "agent_paused");
+    native::until(|| state(&h, 2)["kind"] == "attempt_settled");
+    assert_eq!(state(&h, 2)["attempt"], 2);
+}
+#[test]
 fn subscription_resumes_only_its_session_and_replay_stays_inert() {
     use std::io::BufRead;
     let h = common::Home::new();
@@ -44,7 +62,7 @@ fn master_detail_and_cancel() {
             ui.expect(ESC, "Workspace");
             ui.expect("n", &format!("Session {}", i + 1));
         }
-        response(&h, name, 5000);
+        response(&h, name, 30000);
         ui.type_in(name);
         ui.key(ENTER);
     }

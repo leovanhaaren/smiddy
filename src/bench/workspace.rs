@@ -36,9 +36,8 @@ fn percentile(data: &mut [f64], p: usize) -> f64 {
 fn commits(w: &mut Wire) -> Result<Value> {
     let mut samples: Vec<f64> = serde_json::from_value(w.call("commit_samples", json!({}))?)?;
     ensure!(!samples.is_empty(), "no writer samples");
-    Ok(
-        json!({"samples":samples.len(),"ms_p95":percentile(&mut samples,95),"ms_max":samples.last()}),
-    )
+    let p95 = percentile(&mut samples, 95);
+    Ok(json!({"samples":samples.len(),"ms_p95":p95,"ms_max":samples.last()}))
 }
 fn socket(home: &std::path::Path) -> Result<Wire> {
     Wire::new(UnixStream::connect(home.join(".local/state/sock"))?)
@@ -104,7 +103,7 @@ fn measure(home: &std::path::Path, n: usize, idle: usize, client: &mut Child) ->
     let daemon = wire.call("hello", json!({}))?["pid"]
         .as_u64()
         .context("missing pid")? as u32;
-    let script: Vec<_> = (0..400)
+    let script: Vec<_> = (0..1200)
         .map(|i| json!({"at_ms":i*50,"choices":[{"delta":{"content":"word "}}]}))
         .collect();
     fs::write(home.join(".config/sim.json"), json!([script]).to_string())?;
@@ -171,6 +170,7 @@ fn measure(home: &std::path::Path, n: usize, idle: usize, client: &mut Child) ->
     let (da, dr) = usage(daemon)?;
     let secs = start.elapsed().as_secs_f64();
     check(&mut wire)?;
+    ensure!(!blocked.is_null(), "no blocked writer samples");
     // Do not drain even the handshake. A peer close must make a write fail.
     let err = slow
         .context("missing non-reader")?
@@ -186,6 +186,12 @@ fn measure(home: &std::path::Path, n: usize, idle: usize, client: &mut Child) ->
         ),
         "non-reader: {err}"
     );
+    // Closing both pipes at once races a live redraw. Signal EOF first and
+    // drain the final frames until the client has closed its end.
+    drop(input);
+    for line in lines {
+        line?;
+    }
     Ok(
         json!({"streams":n,"seconds":secs,"typing_ms_p50":percentile(&mut typing,50),"typing_ms_p95":percentile(&mut typing,95),"typing_ms_p99":percentile(&mut typing,99),"switch_ms_p95":percentile(&mut switching,95),
         "client_cpu_pct":(ca-a)*100./secs,"daemon_cpu_pct":(da-b)*100./secs,"client_rss_bytes":cr,"daemon_rss_bytes":dr,
@@ -196,10 +202,15 @@ pub fn run(streams: &str, idle: usize) -> Result<()> {
     ensure!((2..=1000).contains(&idle), "expected 2..1000 idle sessions");
     let mut levels = Vec::new();
     let mut metrics = json!({});
+    let mut budgets = json!({});
+    let mut largest = None;
+    let mut pass_at_4 = None;
+    let mut failed = false;
     for part in streams.split(',') {
         let n = part.parse::<usize>()?;
         ensure!((1..=32).contains(&n), "expected 1..32 streams");
-        isolated(n, |home| {
+        let mut measured = None;
+        let result = isolated(n, |home| {
             seed(home, n, idle)?;
             let mut client = command(home)?
                 .args(["--provider", "sim"])
@@ -215,18 +226,45 @@ pub fn run(streams: &str, idle: usize) -> Result<()> {
             let status = client.wait()?;
             let level = result?;
             ensure!(status.success(), "client failed");
-            for k in ["typing_ms_p95", "switch_ms_p95"] {
-                metrics[format!("n{n}_{k}")] = level[k].clone();
-            }
-            metrics[format!("n{n}_commit_ms_p95")] = level["commit_nonreader"]["ms_p95"].clone();
-            levels.push(level);
+            measured = Some(level);
             Ok(())
-        })?;
+        });
+        // TBD limits pass on production of a complete measurement, not on
+        // a guessed numeric threshold. Failed levels keep their own error.
+        for k in ["typing_ms_p95", "switch_ms_p95", "commit_ms_p95"] {
+            budgets[format!("n{n}_{k}")] = Value::Null;
+        }
+        if n == 4 {
+            pass_at_4 = Some(result.is_ok());
+        }
+        match result {
+            Ok(()) => {
+                let mut level = measured.context("missing measurement")?;
+                level["pass"] = json!(true);
+                for k in ["typing_ms_p95", "switch_ms_p95"] {
+                    metrics[format!("n{n}_{k}")] = level[k].clone();
+                }
+                metrics[format!("n{n}_commit_ms_p95")] =
+                    level["commit_nonreader"]["ms_p95"].clone();
+                largest = Some(n.max(largest.unwrap_or_default()));
+                levels.push(level);
+            }
+            Err(error) => {
+                failed = true;
+                levels.push(json!({"streams":n,"pass":false,"error":error.to_string()}));
+            }
+        }
     }
+    let largest = if !failed && largest == Some(32) {
+        json!("≥32")
+    } else {
+        json!(largest)
+    };
     let build = format!("{:x}", Sha256::digest(fs::read(env::current_exe()?)?));
     println!(
         "{}",
-        json!({"build_id":build,"machine":machine(),"idle":idle,"samples_per_level":COUNT,"levels":levels,"metrics":metrics,"budgets":{},"largest_passing":null,"timing":"pipe key to ratatui frame; switch between adjacent rows (N=1 alternates with idle); budgets unset"})
+        json!({"build_id":build,"machine":machine(),"idle":idle,"samples_per_level":COUNT,"levels":levels,"metrics":metrics,"budgets":budgets,"evaluation":"TBD: pass on complete report","pass_at_4":pass_at_4,"largest_passing":largest,"timing":"pipe key to ratatui frame; switch between adjacent rows (N=1 alternates with idle); budgets unset"})
     );
+    ensure!(!failed, "one or more workspace levels failed; see JSON");
     Ok(())
 }

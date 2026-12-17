@@ -77,7 +77,10 @@ impl Client<'_> {
             read_only,
             ..Default::default()
         });
-        next.sync(&mut self.wire)?;
+        if let Err(error) = next.sync(&mut self.wire) {
+            self.cached.insert(session, next);
+            return Err(error);
+        }
         self.cached
             .insert(self.view.session, std::mem::replace(&mut self.view, next));
         Ok(())
@@ -134,6 +137,7 @@ impl Client<'_> {
                 self.filter.clear();
                 self.select(session)?;
                 self.view.anchor = Some(turn as usize - 1);
+                self.view.top = None;
                 self.wire
                     .call("handle", json!({"session":session,"turn":turn}))?;
                 self.pending = Value::Null;
@@ -196,7 +200,7 @@ impl Client<'_> {
             area,
         );
     }
-    pub(super) fn draw(&self, f: &mut Frame) {
+    pub(super) fn draw(&mut self, f: &mut Frame) {
         let v = &self.view;
         if v.inspector.active() {
             v.inspector.draw(f, v.session);
@@ -216,7 +220,7 @@ impl Client<'_> {
                 Layout::horizontal([Constraint::Percentage(35), Constraint::Fill(1)]).areas(body);
             self.list(f, left);
             let label = if self.selected().is_some() {
-                v.conversation(f, right);
+                self.view.conversation(f, right);
                 heading
             } else {
                 "No matches".into()
@@ -236,7 +240,15 @@ impl Client<'_> {
             } else if self.filtering || !self.filter.is_empty() {
                 format!("/{}{}", self.filter, if self.filtering { "▏" } else { "" })
             } else {
-                "● needs attention  Ctrl+C quit".into()
+                let pending = self
+                    .rows
+                    .iter()
+                    .filter(|r| r["attention"].is_number())
+                    .count();
+                format!(
+                    "● {pending} pending  ·  {} sessions  PgUp/PgDn scroll  Ctrl+C quit",
+                    self.rows.len()
+                )
             };
             f.render_widget(Paragraph::new(status), input);
         } else {
@@ -247,7 +259,7 @@ impl Client<'_> {
                         String::new()
                     } else {
                         format!(
-                            "   ● #{} {}  Esc o",
+                            "   ● Session {} {}  Esc o",
                             id(&self.pending),
                             field(&self.pending, "reason")
                         )
@@ -256,7 +268,8 @@ impl Client<'_> {
                 .bold(),
                 title,
             );
-            v.conversation(f, body);
+            self.view.conversation(f, body);
+            let v = &self.view;
             let action = if v.read_only {
                 "Read only"
             } else {

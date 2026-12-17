@@ -94,7 +94,12 @@ pub fn recover(db: &Shared) -> Result<()> {
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<i64>>>()?;
     for session in sessions {
-        resume(db, &log, session)?;
+        if resume(db, &log, session).is_err() {
+            // Never print blob contents or provider errors. A bad intent in
+            // one session must not strand other recoverable turns.
+            eprintln!("Session {session}: could not recover the last intent");
+            pause(&log, session)?;
+        }
     }
     Ok(())
 }
@@ -218,6 +223,17 @@ pub fn cancel(log: &Log, session: i64, expected: i64) -> Result<()> {
     Ok(())
 }
 
+fn pause(log: &Log, session: i64) -> Result<()> {
+    let (pos, kind): (Position, String) = log.0.query_row(
+        "SELECT turn,step,attempt,kind FROM events WHERE session_id=? ORDER BY seq DESC LIMIT 1",
+        [session],
+        |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?)),
+    )?;
+    if kind != "agent_paused" {
+        log.record(session,pos,None,"agent_paused",json!({"text":"Agent paused: could not record or recover progress. Run smiddy daemon restart."}))?;
+    }
+    Ok(())
+}
 pub fn launch(db: &Shared, session: i64, pos: Position, intent: Value, settled: Option<Value>) {
     let job = Job {
         db: db.clone(),
@@ -228,9 +244,8 @@ pub fn launch(db: &Shared, session: i64, pos: Position, intent: Value, settled: 
         if run(&job, pos, intent, settled).is_err() {
             // Don't close an uncertain intent with an attempt failure. Restart
             // must reconcile the last committed boundary.
-            if let Ok(log) = job.lock()
-                && let Ok(last)=log.0.query_row("SELECT turn,step,attempt FROM events WHERE session_id=? ORDER BY seq DESC LIMIT 1",[session],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))) {
-                let _=log.record(session,last,None,"agent_paused",json!({"text":"Agent paused: could not record progress. Run smiddy daemon restart."}));
+            if let Ok(log) = job.lock() {
+                let _ = pause(&log, session);
             }
         }
     });
