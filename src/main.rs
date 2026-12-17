@@ -1,3 +1,4 @@
+mod agent;
 mod batch;
 mod bench;
 mod context;
@@ -6,6 +7,7 @@ mod inspector;
 mod log;
 mod provider;
 mod replay;
+mod tools;
 mod tui;
 
 use anyhow::{Context, Result, bail, ensure};

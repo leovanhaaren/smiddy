@@ -50,14 +50,18 @@ impl Log {
                         response.consume(payload["deltas"].as_array().context("missing deltas")?)?
                     }
                     "attempt_settled" => {
-                        let text = std::mem::take(&mut response).finish()?;
+                        let message = std::mem::take(&mut response).finish()?;
                         ensure!(
-                            payload["text"] == text,
+                            payload == message,
                             "recorded deltas disagree with settlement"
                         );
                     }
-                    "attempt_interrupted" | "attempt_failed" | "tool_started" | "tool_finished" => {
-                    }
+                    "agent_paused"
+                    | "turn_failed"
+                    | "attempt_interrupted"
+                    | "attempt_failed"
+                    | "tool_started"
+                    | "tool_finished" => {}
                     _ => bail!("unsupported replay event: {kind}"),
                 }
                 let number = |key: &str| event[key].as_i64().context("invalid event path");

@@ -15,6 +15,10 @@ struct View {
     turn_starts: Vec<usize>,
     anchor: Option<usize>,
     history: String,
+    expanded: bool,
+    details: Vec<(usize, String)>,
+    running: bool,
+    step_failed: bool,
     partial: String,
     input: String,
     error: String,
@@ -39,8 +43,20 @@ impl View {
             .and_then(|k| self.turn_starts.get(k + 1))
             .copied()
             .unwrap_or(self.history.len());
-        let mut content = self.history[..end].to_owned();
-        if self.busy && end == self.history.len() {
+        let mut content = String::new();
+        let mut start = 0;
+        if self.expanded {
+            for (at, line) in &self.details {
+                if *at > end {
+                    break;
+                }
+                content.push_str(&self.history[start..*at]);
+                content.push_str(line);
+                start = *at;
+            }
+        }
+        content.push_str(&self.history[start..end]);
+        if self.busy && !self.running && end == self.history.len() {
             content.push_str(&format!("smiddy: {}…", self.partial))
         }
         let p = Paragraph::new(content).wrap(Wrap { trim: false });
@@ -57,7 +73,7 @@ impl View {
                 };
                 let turn = self.anchor.map_or(self.turn, |k| k as i64 + 1);
                 format!(
-                    "{action}   Ctrl+T Inspector   ↑↓ turn {turn}   Ctrl+C quit   Session {}",
+                    "{action}  Ctrl+O tools  Ctrl+T Inspector  ↑↓ turn {turn}  Ctrl+C quit  Session {}",
                     self.session
                 )
             } else {
@@ -82,7 +98,14 @@ impl View {
                 ensure!(e["seq"] == self.cursor + 1, "event gap");
                 if matches!(
                     e["event"].as_str(),
-                    Some("user" | "attempt_settled" | "attempt_failed" | "chunk_batch")
+                    Some(
+                        "user"
+                            | "tool_started"
+                            | "tool_finished"
+                            | "attempt_settled"
+                            | "attempt_failed"
+                            | "chunk_batch"
+                    )
                 ) {
                     wire.expand(&mut e)?;
                 }
@@ -95,6 +118,7 @@ impl View {
                         self.history.push_str(&format!("you: {text}\n"));
                     }
                     "attempt_started" => {
+                        self.running = false;
                         self.busy = true;
                         self.partial.clear()
                     }
@@ -106,11 +130,70 @@ impl View {
                             }
                         }
                     }
-                    "attempt_settled" | "attempt_failed" => {
-                        self.busy = false;
+                    "tool_started" | "tool_finished" => {
+                        let line = if e["event"] == "tool_started" {
+                            let args = p["args"].to_string();
+                            let short = args.chars().take(240).collect::<String>();
+                            let suffix = if args.len() > short.len() { "…" } else { "" };
+                            format!("  {} {short}{suffix}\n", p["name"].as_str().unwrap_or("?"))
+                        } else if p["attention"] == true {
+                            self.history
+                                .push_str("attention: interrupted: outcome unknown\n");
+                            String::new()
+                        } else {
+                            if p["failed"] == true && !self.step_failed {
+                                self.step_failed = true;
+                                let at = self.history.len();
+                                self.history.pop();
+                                self.history.push_str(" (error)\n");
+                                for (offset, _) in self
+                                    .details
+                                    .iter_mut()
+                                    .rev()
+                                    .take_while(|(offset, _)| *offset == at)
+                                {
+                                    *offset = self.history.len();
+                                }
+                            }
+                            let preview = p["result"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .chars()
+                                .take(240)
+                                .map(|c| {
+                                    if c.is_control() && c != '\n' {
+                                        '�'
+                                    } else {
+                                        c
+                                    }
+                                })
+                                .collect::<String>();
+                            format!("    {}\n", preview.trim_end().replace('\n', "\n    "))
+                        };
+                        self.details.push((self.history.len(), line));
+                    }
+                    "attempt_settled" | "attempt_failed" | "turn_failed" | "agent_paused" => {
                         self.error.clear();
-                        self.history.push_str(&format!("smiddy: {text}\n"));
-                        if e["event"] == "attempt_failed" {
+                        self.running = p["calls"].is_array();
+                        self.busy = self.running;
+                        if !text.is_empty() {
+                            let suffix = if p["truncated"] == true {
+                                " [truncated]"
+                            } else {
+                                ""
+                            };
+                            self.history.push_str(&format!("smiddy: {text}{suffix}\n"));
+                        }
+                        if let Some(calls) = p["calls"].as_array() {
+                            self.step_failed = false;
+                            let names = calls
+                                .iter()
+                                .filter_map(|c| c["name"].as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            self.history.push_str(&format!("tools: {names}\n"));
+                        }
+                        if e["event"] != "attempt_settled" {
                             self.error = text.into()
                         }
                     }
@@ -154,7 +237,7 @@ impl Client<'_> {
             std::process::id(),
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
         );
-        let p = json!({"text":self.view.input,"provider":self.provider,"request_id":id});
+        let p = json!({"text":self.view.input,"provider":self.provider,"request_id":id,"cwd":env::current_dir()?});
         let r = self.wire.call("submit", p.clone()).or_else(|e| {
             if !disconnected(&e) {
                 return Err(e);
@@ -176,6 +259,10 @@ impl Client<'_> {
                 .view
                 .inspector
                 .key(k.code, &mut self.wire, self.view.session);
+        }
+        if k.code == KeyCode::Char('o') && k.modifiers.contains(KeyModifiers::CONTROL) {
+            self.view.expanded = !self.view.expanded;
+            return;
         }
         match k.code {
             KeyCode::Up => {
@@ -284,6 +371,10 @@ impl Client<'_> {
             // Single terminal key sequences on their own line exercise the
             // interactive navigation path on the pipe's TestBackend.
             let key = match line.as_str() {
+                "\x0f" => Some(event::KeyEvent::new(
+                    KeyCode::Char('o'),
+                    KeyModifiers::CONTROL,
+                )),
                 "\x14" => Some(event::KeyEvent::new(
                     KeyCode::Char('t'),
                     KeyModifiers::CONTROL,
