@@ -15,6 +15,7 @@ Edit `config.toml`, `providers.toml`, `prompts/system.md` and `tools/{read,write
 The default provider is explabs; `smiddy --provider sim` works offline.
 For HTTP providers set the corresponding daemon environment variable (`EXPLABS_API_KEY`, `OPENROUTER_API_KEY` or `OPENCODE_API_KEY`).
 Restart with `smiddy daemon restart` after environment changes.
+Plugins are off by default. See [Plugins](plugins.md) for the duration example, explicit `plugins.toml` loading, `smiddy plugins reload` and the JSONL protocol.
 Bash tools do not inherit variables ending in `_API_KEY`; this is not a sandbox.
 
 Start with `smiddy --provider openrouter` or type `/model opencode-go:claude-haiku-5-5` and press Enter in Assistant.

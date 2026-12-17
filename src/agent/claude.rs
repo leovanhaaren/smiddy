@@ -18,7 +18,7 @@ pub fn intent(
     // Attention receipts are not permission to continue an interrupted backend.
     let last:Option<(String,String,String)> = log.0.query_row(
         "SELECT json_extract(s.payload,'$.claude'),json_extract(s.payload,'$.cwd'),
-          (SELECT kind FROM events WHERE session_id=s.session_id AND turn=s.turn ORDER BY seq DESC LIMIT 1)
+          (SELECT kind FROM events WHERE session_id=s.session_id AND turn=s.turn AND kind NOT GLOB 'plugin_*' ORDER BY seq DESC LIMIT 1)
          FROM events s WHERE session_id=? AND kind='claude_started' ORDER BY seq DESC LIMIT 1",
         [session],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
     let resume = last.is_some();

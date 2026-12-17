@@ -221,10 +221,12 @@ pub fn run(args: &[String]) -> Result<()> {
         ["workspace", "--streams", streams, "--idle", idle, "--json"] => {
             workspace::run(streams, idle.parse()?)
         }
+        ["plugins"] | ["plugins", "--json"] => workspace::plugins(),
+        ["observer", mode @ ("healthy" | "stalled")] => workspace::observer(mode),
         ["compare", a, b] => compare(a, b),
         _ => {
             bail!(
-                "usage: smiddy bench startup --provider sim --json | bench inspector --events 10000,100000 --json | bench workspace --streams 1,2,4,8,16,32 --idle 200 --json | bench compare a.json b.json"
+                "usage: smiddy bench startup --provider sim --json | bench inspector --events 10000,100000 --json | bench workspace --streams 1,2,4,8,16,32 --idle 200 --json | bench plugins | bench compare a.json b.json"
             )
         }
     }

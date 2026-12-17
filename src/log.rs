@@ -108,15 +108,19 @@ impl Log {
             .unwrap_or(Value::Null))
     }
     pub fn head(&self, session: i64) -> Result<(i64, i64, String, i64)> {
-        Ok(self
+        let head=self
             .0
             .query_row(
-                "SELECT turn,attempt,kind,seq FROM events WHERE session_id=? ORDER BY seq DESC LIMIT 1",
+                "SELECT turn,attempt,kind,(SELECT max(seq) FROM events WHERE session_id=?1)
+                 FROM events WHERE session_id=?1 AND kind NOT GLOB 'plugin_*' ORDER BY seq DESC LIMIT 1",
                 [session],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
-            .optional()?
-            .unwrap_or_default())
+            .optional()?;
+        match head {
+            Some(h) => Ok(h),
+            None => Ok((0, 0, String::new(), self.cursor(session)?)),
+        }
     }
     pub fn messages(&self, session: i64, context: &Value, system: &str) -> Result<Vec<Value>> {
         crate::context::messages(self.get(system)?, context, |seq| {

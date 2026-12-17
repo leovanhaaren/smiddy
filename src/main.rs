@@ -5,6 +5,7 @@ mod context;
 mod daemon;
 mod inspector;
 mod log;
+mod plugins;
 mod provider;
 mod replay;
 mod tools;
@@ -170,6 +171,20 @@ fn main() -> Result<()> {
         ["daemon"] => daemon::serve(paths),
         ["daemon", "stop"] => daemon::stop(&paths, false),
         ["daemon", "restart"] => daemon::stop(&paths, true),
+        ["plugins", "reload"] => {
+            println!(
+                "{}",
+                daemon::attach(&paths)?.call("plugins_reload", json!({}))?
+            );
+            Ok(())
+        }
+        ["plugins", "run", name, input] => {
+            println!(
+                "{}",
+                daemon::attach(&paths)?.call("plugins_run", json!({"name":name,"input":input}))?
+            );
+            Ok(())
+        }
         ["status"] => {
             println!("{}", daemon::attach(&paths)?.call("hello", json!({}))?);
             Ok(())
@@ -188,7 +203,7 @@ fn main() -> Result<()> {
         [] => tui::run(paths, None, 1),
         ["--provider", name] => tui::run(paths, Some(name), 1),
         _ => bail!(
-            "usage: smiddy [--provider NAME[:MODEL]] | --session ID | log --session ID --json (JSON Lines) | replay --session ID --provider sim | status | daemon [stop|restart] | bench ..."
+            "usage: smiddy [--provider NAME[:MODEL]] | --session ID | log --session ID --json (JSON Lines) | replay --session ID --provider sim | plugins reload | plugins run NAME INPUT | status | daemon [stop|restart] | bench ..."
         ),
     }
 }

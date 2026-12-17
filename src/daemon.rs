@@ -123,6 +123,16 @@ pub fn stop(paths: &Paths, restart: bool) -> Result<()> {
 }
 
 use crate::agent::{Shared, database};
+fn existing_request(log: &Log, id: &str) -> Result<Option<(i64, i64)>> {
+    Ok(log
+        .0
+        .query_row(
+            "SELECT session_id,turn FROM events WHERE kind='user' AND json_extract(payload,'$.request_id')=?",
+            [id],
+            |r| Ok((r.get::<_,i64>(0)?,r.get(1)?)),
+        )
+        .optional()?)
+}
 fn submit(paths: &Paths, db: &Shared, session: i64, p: &Value) -> Result<i64> {
     let log = database(db)?;
     ensure!(log.live(session)?, "unknown or read-only session");
@@ -130,16 +140,8 @@ fn submit(paths: &Paths, db: &Shared, session: i64, p: &Value) -> Result<i64> {
         .as_str()
         .filter(|s| !s.is_empty() && s.len() <= 128)
         .context("invalid request_id")?;
-    if let Some((owner,existing)) = log
-        .0
-        .query_row(
-            "SELECT session_id,turn FROM events WHERE kind='user' AND json_extract(payload,'$.request_id')=?",
-            [id],
-            |r| Ok((r.get::<_,i64>(0)?,r.get(1)?)),
-        )
-        .optional()?
-    {
-        ensure!(owner==session,"request_id belongs to another session");
+    if let Some((owner, existing)) = existing_request(&log, id)? {
+        ensure!(owner == session, "request_id belongs to another session");
         return Ok(existing);
     }
     let (last, _, kind, _) = log.head(session)?;
@@ -182,18 +184,18 @@ fn submit(paths: &Paths, db: &Shared, session: i64, p: &Value) -> Result<i64> {
         "user",
         json!({"request_id":id,"text":text}),
     )?;
-    let intent = if config["name"] == "claude-code" {
+    let mut intent = if config["name"] == "claude-code" {
         agent::claude::intent(&log, session, &config, &cwd, explicit)?
     } else {
         agent::intent(&log, session, paths, &config, &system, &cwd)?
     };
-    log.record(
-        session,
-        (turn, 1, 1),
-        None,
-        "attempt_started",
-        intent.clone(),
-    )?;
+    let kind = if config["name"] != "claude-code" && plugins::needs_preparation() {
+        intent["preparing"] = json!(true);
+        "request_preparing"
+    } else {
+        "attempt_started"
+    };
+    log.record(session, (turn, 1, 1), None, kind, intent.clone())?;
     tx.commit()?;
     agent::launch(db, session, (turn, 1, 1), intent, None);
     Ok(turn)
@@ -207,7 +209,9 @@ fn handle(paths: &Paths, db: &Shared, r: &Value) -> Result<Value> {
     // Lifecycle methods must survive a version change so explicit restart works.
     if r["method"] == "stop" {
         fs::remove_file(paths.socket())?;
+        // Mark shutdown before interrupting hooks so recovery keeps the pending intent.
         tools::stop();
+        plugins::stop();
         return Ok(json!(true));
     }
     ensure!(r["v"] == 1, "protocol mismatch; run smiddy daemon restart");
@@ -216,6 +220,8 @@ fn handle(paths: &Paths, db: &Shared, r: &Value) -> Result<Value> {
         None => 1,
     };
     Ok(match r["method"].as_str().unwrap_or_default() {
+        "plugins_reload" => plugins::reload(paths, db)?,
+        "plugins_run" => plugins::command(p)?,
         "model" => {
             let (cfg, _) = provider::settings(
                 paths,
@@ -229,6 +235,7 @@ fn handle(paths: &Paths, db: &Shared, r: &Value) -> Result<Value> {
             json!({"name":cfg["name"],"model":cfg["model"]})
         }
         "pending" => database(db)?.pending()?,
+        "plugin_samples" => plugins::samples()?,
         "commit_samples" => bench::workspace::samples()?,
         "create" => json!({"session":database(db)?.create()?}),
         "list" => Value::Array(database(db)?.list(p["after"].as_i64().unwrap_or(0))?),
@@ -345,6 +352,7 @@ pub fn serve(paths: Paths) -> Result<()> {
     if env::var_os("SMIDDY_BENCH_COMMITS").is_some() {
         bench::workspace::instrument();
     }
+    plugins::initialize(&paths, &db)?;
     agent::recover(&db)?;
     let paths = Arc::new(paths);
     for stream in UnixListener::bind(paths.socket())?.incoming() {
