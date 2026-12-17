@@ -210,8 +210,10 @@ impl Handle {
             if let Some(r) = q.requests.pop_front() {
                 drop(q);
                 *session = r.params["session"].as_i64().unwrap_or(1);
-                // The caller has timed out. No exchange ran; the plugin is still usable.
-                if Instant::now() >= r.deadline {
+                // Don't start an exchange on the last scheduling tick: queue
+                // delay alone is not evidence that the plugin is unresponsive.
+                let reserve = (self.limits.timeout / 10).min(Duration::from_millis(5));
+                if r.deadline.saturating_duration_since(Instant::now()) <= reserve {
                     continue;
                 }
                 let value = plugin.call(r.hook, &r.params, r.deadline)?;

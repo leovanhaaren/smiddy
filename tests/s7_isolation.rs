@@ -120,6 +120,76 @@ fn crash_before_first_request_recovers_the_accepted_turn_once() {
     assert!(records(&h, "attempt_interrupted").is_empty());
 }
 #[test]
+fn graceful_restart_preserves_pending_request_addition() {
+    let h = Home::new();
+    h.status();
+    let config = external(
+        &h,
+        "prepare",
+        r#"if method=='hello': result={'before_request':True}
+    elif not os.path.exists('waiting'):
+        open('waiting','w').close()
+        sys.stdin.read()
+    else: result='Recovered addition.'"#,
+    );
+    reload(&h, &format!("timeout_ms=3000\n{config}"));
+    native::submit(&h);
+    native::until(|| h.0.join(".config/waiting").exists());
+    assert_eq!(h.rpc("attach", json!({}))["kind"], "request_preparing");
+    native::restart(&h);
+    native::until(|| records(&h, "attempt_settled").len() == 1);
+    let attempts = records(&h, "attempt_started");
+    assert_eq!(attempts.len(), 1);
+    let system = h.rpc(
+        "blob",
+        json!({"id":attempts[0]["payload"]["system"],"offset":0}),
+    );
+    assert_eq!(
+        system["part"]
+            .as_str()
+            .unwrap()
+            .matches("Recovered addition.")
+            .count(),
+        1
+    );
+    assert!(records(&h, "attempt_interrupted").is_empty());
+}
+
+#[test]
+fn queued_command_expires_without_running_or_disabling_plugin() {
+    let h = Home::new();
+    h.status();
+    let config = external(
+        &h,
+        "slow",
+        r#"if method=='hello': result['commands']=['ping']
+    elif method=='commands':
+        with open('calls','a') as f: print(json.dumps(p['input']),file=f)
+        result='pong'
+    elif p['event']=='user':
+        open('waiting','w').close()
+        while not os.path.exists('release'): time.sleep(0.005)"#,
+    );
+    // Keep on_event alive past the interactive call's 3 s ceiling.
+    reload(&h, &format!("timeout_ms=8000\n{config}"));
+    native::submit(&h);
+    native::until(|| h.0.join(".config/waiting").exists());
+    let start = Instant::now();
+    let out = h
+        .cmd()
+        .args(["plugins", "run", "ping", "expired"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("plugin unavailable"));
+    assert!(start.elapsed() >= Duration::from_secs(3));
+    fs::write(h.0.join(".config/release"), "").unwrap();
+    assert_eq!(cli(&h, &["plugins", "run", "ping", "fresh"]), "pong");
+    assert_eq!(file(&h, "calls"), vec![json!("fresh")]);
+    assert!(records(&h, "plugin_disabled").is_empty());
+}
+
+#[test]
 fn exact_oldest_loss_and_command_survives_full_queue() {
     let h = Home::new();
     h.status();

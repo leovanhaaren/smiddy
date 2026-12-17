@@ -281,6 +281,7 @@ fn subscribe(
         paths.data.join("events.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?);
+    log.0.busy_timeout(Duration::from_secs(1))?;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     thread::Builder::new().spawn(move || {
         while rx.recv().is_ok() {
@@ -298,8 +299,8 @@ fn publish(log: &Log, observers: &[Arc<Handle>], cursor: &mut i64) -> Result<()>
     let mut stmt=log.0.prepare_cached("SELECT rowid,session_id,seq,kind NOT GLOB 'plugin_*' AND session_id IN (SELECT id FROM live_sessions) FROM events WHERE rowid>? ORDER BY rowid")?;
     let mut rows = stmt.query([*cursor])?;
     while let Some(row) = rows.next()? {
-        *cursor = row.get(0)?;
         if !row.get::<_, bool>(3)? {
+            *cursor = row.get(0)?;
             continue;
         }
         let session = row.get(1)?;
@@ -314,6 +315,7 @@ fn publish(log: &Log, observers: &[Arc<Handle>], cursor: &mut i64) -> Result<()>
         for h in observers {
             h.notify(event.clone())
         }
+        *cursor = row.get(0)?;
     }
     Ok(())
 }

@@ -209,8 +209,9 @@ fn handle(paths: &Paths, db: &Shared, r: &Value) -> Result<Value> {
     // Lifecycle methods must survive a version change so explicit restart works.
     if r["method"] == "stop" {
         fs::remove_file(paths.socket())?;
-        plugins::stop();
+        // Mark shutdown before interrupting hooks so recovery keeps the pending intent.
         tools::stop();
+        plugins::stop();
         return Ok(json!(true));
     }
     ensure!(r["v"] == 1, "protocol mismatch; run smiddy daemon restart");

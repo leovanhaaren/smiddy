@@ -327,6 +327,9 @@ fn run(job: &Job, mut pos: Position, mut intent: Value, mut settled: Option<Valu
     if intent["preparing"] == true {
         let hooks = plugins::before(job.session, pos.0, pos.1);
         let log = job.lock()?;
+        if tools::stopping() {
+            return Ok(());
+        }
         intent
             .as_object_mut()
             .context("missing intent")?
@@ -398,6 +401,9 @@ fn run(job: &Job, mut pos: Position, mut intent: Value, mut settled: Option<Valu
         drop(log);
         let hooks = plugins::before(job.session, pos.0, pos.1);
         let log = job.lock()?;
+        if tools::stopping() {
+            return Ok(());
+        }
         hooks.apply(&log, &mut intent)?;
         intent["context"] = json!(log.context(job.session)?);
         log.record(job.session, pos, None, "attempt_started", intent.clone())?;
