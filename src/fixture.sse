@@ -1,0 +1,6 @@
+0 data: {"choices":[{"delta":{"role":"assistant"}}]}
+12 data: {"choices":[{"delta":{"reasoning_content":"ready"}}]}
+24 data: {"choices":[{"delta":{"content":"Hello, "}}]}
+360 data: {"choices":[{"delta":{"content":"world!"}}]}
+440 data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
+450 data: [DONE]

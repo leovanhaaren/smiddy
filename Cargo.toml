@@ -1,0 +1,15 @@
+[package]
+name = "smiddy"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+crossterm = "0.29"
+ratatui = {version="0.30", features=["unstable-rendered-line-info"]}
+reqwest = {version="0.12", default-features=false, features=["blocking","json","rustls-tls"]}
+rusqlite = {version="0.37", features=["bundled"]}
+serde_json = "1"
+sha2 = "0.10"
+toml = "0.9"
+libc = "0.2"
