@@ -136,11 +136,17 @@ pub fn execute(
     cwd: &Path,
     name: &str,
     args: &Value,
+    shell: Option<u64>,
     cancelled: impl Fn() -> bool,
 ) -> Result<(String, bool)> {
     let arg = |k: &str| args[k].as_str().expect("validated argument");
     if name == "bash" {
-        return bash(cwd, arg("command"), cancelled);
+        return bash(
+            cwd,
+            arg("command"),
+            shell.context("missing shell")?,
+            cancelled,
+        );
     }
     let path = cwd.join(arg("path"));
     if name == "read" {
@@ -195,7 +201,12 @@ pub fn stop() {
     }
 }
 
-fn bash(cwd: &Path, command: &str, cancelled: impl Fn() -> bool) -> Result<(String, bool)> {
+fn bash(
+    cwd: &Path,
+    command: &str,
+    tool: u64,
+    cancelled: impl Fn() -> bool,
+) -> Result<(String, bool)> {
     let (mut output, writer) = UnixStream::pair()?;
     output.set_nonblocking(true)?;
     let mut child = Command::new("/bin/bash")
@@ -204,6 +215,7 @@ fn bash(cwd: &Path, command: &str, cancelled: impl Fn() -> bool) -> Result<(Stri
         .env_clear()
         .envs(env::vars_os().filter(|(k, _)| !k.to_string_lossy().ends_with("_API_KEY")))
         .env_remove("BASH_ENV")
+        .env("SMIDDY_TOOL", tool.to_string())
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(OwnedFd::from(writer.try_clone()?))

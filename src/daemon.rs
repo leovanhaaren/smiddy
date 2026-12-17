@@ -11,6 +11,8 @@ use std::{
     time::Instant,
 };
 
+pub mod upgrade;
+
 fn lock(paths: &Paths, name: &str) -> Result<File> {
     Ok(File::options()
         .create(true)
@@ -84,8 +86,10 @@ fn start(paths: &Paths) -> Result<Wire> {
             }
         }
     }
-    let mut child = Command::new(env::current_exe()?)
+    let mut child = Command::new(upgrade::selected(paths)?)
         .arg("daemon")
+        .env_remove("SMIDDY_TEST_BUILD_ID")
+        .env_remove("SMIDDY_TOOL")
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -204,7 +208,9 @@ fn submit(paths: &Paths, db: &Shared, session: i64, p: &Value) -> Result<i64> {
 fn handle(paths: &Paths, db: &Shared, r: &Value) -> Result<Value> {
     let p = &r["params"];
     if r["method"] == "hello" {
-        return Ok(json!({"v":1,"pid":std::process::id(),"workspace":true}));
+        return Ok(
+            json!({"v":1,"pid":std::process::id(),"workspace":true,"version":upgrade::version(),"schema":upgrade::SCHEMA}),
+        );
     }
     // Lifecycle methods must survive a version change so explicit restart works.
     if r["method"] == "stop" {
@@ -215,6 +221,10 @@ fn handle(paths: &Paths, db: &Shared, r: &Value) -> Result<Value> {
         return Ok(json!(true));
     }
     ensure!(r["v"] == 1, "protocol mismatch; run smiddy daemon restart");
+    let _admission = match r["method"].as_str() {
+        Some("submit" | "plugins_reload" | "plugins_run") => Some(upgrade::admit()?),
+        _ => None,
+    };
     let session = match p.get("session") {
         Some(v) => v.as_i64().context("invalid session")?,
         None => 1,
@@ -295,6 +305,9 @@ fn client(paths: &Paths, db: &Shared, socket: UnixStream) -> Result<()> {
         if r["v"] == 1 && r["method"] == "subscribe" {
             return subscribe(db, wire, &r);
         }
+        if r["v"] == 1 && r["method"] == "upgrade" {
+            return upgrade::request(paths, db, wire, &r);
+        }
         let mut reply = json!({"id":r["id"]});
         match handle(paths, db, &r) {
             Ok(v) => reply["result"] = v,
@@ -347,6 +360,7 @@ pub fn serve(paths: Paths) -> Result<()> {
         .append(true)
         .open(paths.data.join("writer.lock"))?;
     writer.try_lock().context("data directory in use")?;
+    upgrade::pin()?;
     provider::defaults(&paths)?;
     let db = Arc::new(std::sync::Mutex::new(Log::open(&paths.data)?));
     if env::var_os("SMIDDY_BENCH_COMMITS").is_some() {

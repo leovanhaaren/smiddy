@@ -310,7 +310,9 @@ pub fn launch(db: &Shared, session: i64, pos: Position, intent: Value, settled: 
         session,
         turn: pos.0,
     };
+    let active = daemon::upgrade::job();
     thread::spawn(move || {
+        let _active = active;
         if run(&job, pos, intent, settled).is_err() {
             // Don't close an uncertain intent with an attempt failure. Restart
             // must reconcile the last committed boundary.
@@ -447,16 +449,20 @@ fn run_tool(job: &Job, pos: Position, cwd: &Path, call: &Value, registered: &Val
         None
     };
     drop(job.lock()?);
+    let shell = (name == "bash" && !started).then(daemon::upgrade::Shell::register);
     let (mut result, mut failed) = if started && !safe {
         (tools::UNKNOWN.to_owned(), true)
     } else {
         if let Some(owner) = registered[name]["owner"].as_str() {
             plugins::tool(owner, name, args, job.session).map(|result| (result, false))
         } else {
-            tools::execute(cwd, name, args, || job.lock().is_err())
+            tools::execute(cwd, name, args, shell.as_ref().map(|s| s.0), || {
+                job.lock().is_err()
+            })
         }
         .unwrap_or_else(|e| (format!("error: {e}"), true))
     };
+    let scheduled = shell.and_then(daemon::upgrade::Shell::finish);
     tools::boundary("effect");
     if check_secret(&json!(result)).is_err() {
         result = "error: credential in tool output".into();
@@ -473,6 +479,9 @@ fn run_tool(job: &Job, pos: Position, cwd: &Path, call: &Value, registered: &Val
         json!({"name":name,"result":result,"attention":attention,"failed":failed}),
     )?;
     tools::boundary("result");
+    if let Some(candidate) = scheduled {
+        daemon::upgrade::committed(job.db.clone(), candidate);
+    }
     Ok(())
 }
 

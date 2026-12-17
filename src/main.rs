@@ -168,6 +168,10 @@ fn main() -> Result<()> {
         .collect::<Vec<_>>()
         .as_slice()
     {
+        ["--self-test"] => daemon::upgrade::self_test(&paths),
+        ["daemon", "upgrade", candidate] => daemon::upgrade::command(&paths, Some(candidate)),
+        ["daemon", "rollback"] => daemon::upgrade::command(&paths, None),
+        ["daemon-activate", id] => daemon::upgrade::activate(&paths, id),
         ["daemon"] => daemon::serve(paths),
         ["daemon", "stop"] => daemon::stop(&paths, false),
         ["daemon", "restart"] => daemon::stop(&paths, true),
@@ -203,7 +207,7 @@ fn main() -> Result<()> {
         [] => tui::run(paths, None, 1),
         ["--provider", name] => tui::run(paths, Some(name), 1),
         _ => bail!(
-            "usage: smiddy [--provider NAME[:MODEL]] | --session ID | log --session ID --json (JSON Lines) | replay --session ID --provider sim | plugins reload | plugins run NAME INPUT | status | daemon [stop|restart] | bench ..."
+            "usage: smiddy [--provider NAME[:MODEL]] | --session ID | log --session ID --json (JSON Lines) | replay --session ID --provider sim | plugins reload | plugins run NAME INPUT | status | daemon [stop|restart|upgrade PATH|rollback] | bench ..."
         ),
     }
 }

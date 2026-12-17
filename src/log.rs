@@ -80,6 +80,14 @@ impl Log {
         self.project(session, turn, ts, kind, &payload)
     }
     pub fn cursor(&self, session: i64) -> Result<i64> {
+        // Session zero is the daemon lifecycle journal, never a conversation.
+        if session == 0 {
+            return Ok(self.0.query_row(
+                "SELECT coalesce(max(seq),0) FROM events WHERE session_id=0",
+                [],
+                |row| row.get(0),
+            )?);
+        }
         self.0.query_row("SELECT coalesce((SELECT max(seq) FROM events WHERE session_id=?1),0) FROM sessions WHERE id=?1",[session],|row| row.get(0)).optional()?.context("unknown session")
     }
     pub fn page(&self, session: i64, after: i64, end: i64) -> Result<Vec<Value>> {
