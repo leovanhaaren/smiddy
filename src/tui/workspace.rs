@@ -13,7 +13,109 @@ fn field<'a>(row: &'a Value, name: &str) -> &'a str {
     row[name].as_str().unwrap_or_default()
 }
 
+fn fits(line: &str, width: u16) -> bool {
+    !line.contains(['\n', '\r']) && Line::from(line).width() <= width as usize
+}
+
+// Notices share the key bar. Reserve quit first; keep only complete words.
+fn with_quit(hints: &str, width: u16) -> String {
+    let available = width.saturating_sub(9);
+    let compact = draft_notice(hints, available);
+    let line = compact
+        .as_deref()
+        .unwrap_or(hints)
+        .lines()
+        .next()
+        .unwrap_or_default();
+    let mut end = 0;
+    for word in line.split_inclusive(' ') {
+        let next = end + word.len();
+        if !fits(line[..next].trim_end(), available) {
+            break;
+        }
+        end = next;
+    }
+    let hints = line[..end].trim_end();
+    if hints.is_empty() {
+        "^C quit".into()
+    } else {
+        format!("{hints}  ^C quit")
+    }
+}
+
+// Shorten the instruction before word fitting can discard the handoff filename.
+fn draft_notice(notice: &str, width: u16) -> Option<String> {
+    if fits(notice, width) {
+        return None;
+    }
+    if let Some(name) = notice.strip_prefix(reload::RECOVER) {
+        let path = format!("Reload failed; drafts: runtime/{name}");
+        return Some(if fits(&path, width) {
+            path
+        } else {
+            format!("Draft kept: {name}")
+        });
+    }
+    notice
+        .strip_prefix(reload::REMOVE)
+        .map(|name| format!("Remove: {name}"))
+}
+
 impl Client<'_> {
+    fn session_status(&self) -> String {
+        let v = &self.view;
+        let status = if v.read_only {
+            "replay"
+        } else if v.status.is_empty() {
+            "idle"
+        } else {
+            v.status
+        };
+        format!("Session {} {status}", v.session)
+    }
+
+    fn assistant_title(&self, heading: &str, turn: i64, width: u16) -> String {
+        let model = self
+            .view
+            .model
+            .as_deref()
+            .or(self.provider)
+            .map_or_else(String::new, |m| format!("  ·  {m}"));
+        let attention = if self.pending.is_null() {
+            String::new()
+        } else {
+            format!(
+                "   ● Session {} {}  Esc o",
+                id(&self.pending),
+                field(&self.pending, "reason")
+            )
+        };
+        let full = format!("Assistant  ·  {heading}{model}{attention}");
+        if width >= 100 && fits(&full, width) {
+            return full;
+        }
+        // Below 100 keep the current status even after attention is acknowledged.
+        // Drop the repeated session, then model, turn, and finally other alerts.
+        let current = self.session_status();
+        let same = attention == format!("   ● {current}  Esc o");
+        let status = if same {
+            attention
+        } else {
+            format!("   {current}{attention}")
+        };
+        for title in [
+            format!("Assistant  ·  {heading}{model}{status}"),
+            format!("Assistant  ·  turn {turn}{model}{status}"),
+            format!("Assistant  ·  turn {turn}{status}"),
+            format!("Assistant{status}"),
+        ] {
+            if fits(&title, width) {
+                return title;
+            }
+        }
+        format!("Assistant  ·  {current}")
+    }
+
     pub(super) fn sync(&mut self) -> Result<bool> {
         let mut changed = false;
         if !self.workspace && !self.view.inspector.active() {
@@ -218,7 +320,7 @@ impl Client<'_> {
         }
         let v = &self.view;
         if v.inspector.active() {
-            v.inspector.draw(f, area, v.session);
+            v.inspector.draw(f, area, v.session, &self.session_status());
             return;
         }
         let [title, body, bar, input] = Layout::vertical([
@@ -234,9 +336,17 @@ impl Client<'_> {
             let [left, right] =
                 Layout::horizontal([Constraint::Percentage(35), Constraint::Fill(1)]).areas(body);
             self.list(f, left);
-            let label = if self.selected().is_some() {
+            let label = if let Some(row) = self.selected() {
+                let status = format!("Session {} {}", id(row), field(row, "status"));
                 self.view.conversation(f, right);
-                heading
+                let both = format!("{heading}  ·  {status}");
+                if title.width >= 100 && fits(&format!("Workspace  ·  {heading}"), title.width) {
+                    heading
+                } else if fits(&format!("Workspace  ·  {both}"), title.width) {
+                    both
+                } else {
+                    status
+                }
             } else {
                 "No matches".into()
             };
@@ -249,9 +359,22 @@ impl Client<'_> {
             } else {
                 "j/k ↑↓ move  Enter focus  / filter  o attention  n new  x stop  Ctrl+T inspect"
             };
+            // Shorten Ctrl and omit the arrow alias, then attention and inspect.
+            let help = if bar.width >= 100 {
+                help.into()
+            } else if self.filtering {
+                with_quit(help, bar.width)
+            } else if bar.width >= 80 {
+                with_quit(
+                    "j/k move  Enter focus  / filter  o attention  n new  x stop  ^T inspect",
+                    bar.width,
+                )
+            } else {
+                with_quit("j/k move  Enter focus  / filter  n new  x stop", bar.width)
+            };
             f.render_widget(Paragraph::new(help), bar);
             let status = if !self.notice.is_empty() {
-                self.notice.clone()
+                draft_notice(&self.notice, input.width).unwrap_or_else(|| self.notice.clone())
             } else if self.filtering || !self.filter.is_empty() {
                 format!("/{}{}", self.filter, if self.filtering { "▏" } else { "" })
             } else {
@@ -260,32 +383,23 @@ impl Client<'_> {
                     .iter()
                     .filter(|r| r["attention"].is_number())
                     .count();
-                format!(
-                    "● {pending} pending  ·  {} sessions  PgUp/PgDn scroll  Ctrl+C quit",
-                    self.rows.len()
-                )
+                let counts = format!("● {pending} pending  ·  {} sessions", self.rows.len());
+                let full = format!("{counts}  PgUp/PgDn scroll  Ctrl+C quit");
+                if input.width >= 100 && fits(&full, input.width) {
+                    full
+                } else {
+                    let scroll = format!("{counts}  PgUp/PgDn scroll");
+                    if fits(&scroll, input.width) {
+                        scroll
+                    } else {
+                        counts
+                    }
+                }
             };
             f.render_widget(Paragraph::new(status), input);
         } else {
             f.render_widget(
-                Paragraph::new(format!(
-                    "Assistant  ·  {heading}{}{}",
-                    self.view
-                        .model
-                        .as_deref()
-                        .or(self.provider)
-                        .map_or_else(String::new, |m| format!("  ·  {m}")),
-                    if self.pending.is_null() {
-                        String::new()
-                    } else {
-                        format!(
-                            "   ● Session {} {}  Esc o",
-                            id(&self.pending),
-                            field(&self.pending, "reason")
-                        )
-                    }
-                ))
-                .bold(),
+                Paragraph::new(self.assistant_title(&heading, turn, title.width)).bold(),
                 title,
             );
             self.view.conversation(f, body);
@@ -337,18 +451,33 @@ impl Client<'_> {
             } else {
                 "Enter send"
             };
-            let help = if self.picker.is_some() {
-                "↑↓/jk move  Enter select  Esc cancel".into()
+            let override_hint = if self.picker.is_some() {
+                Some("↑↓/jk move  Enter select  Esc cancel")
             } else if !self.notice.is_empty() {
-                self.notice.clone()
-            } else if !v.error.is_empty() {
-                v.error.clone()
-            } else if self.upgrade.is_some() && area.width <= 80 {
-                format!("{action}  /model  Esc Workspace  ^O tools  ^T Inspector  ↑↓ turn  ^C quit")
+                Some(self.notice.as_str())
             } else {
-                format!(
+                (!v.error.is_empty()).then_some(v.error.as_str())
+            };
+            // Abbreviate Ctrl, then omit turn and tools before losing Inspector.
+            let help = if let Some(hint) = override_hint {
+                if bar.width >= 100 {
+                    hint.to_owned()
+                } else {
+                    with_quit(hint, bar.width)
+                }
+            } else {
+                let full = format!(
                     "{action}  /model  Esc Workspace  Ctrl+O tools  Ctrl+T Inspector  ↑↓ turn  ^C quit"
-                )
+                );
+                if fits(&full, bar.width) {
+                    full
+                } else if bar.width >= 75 {
+                    format!(
+                        "{action}  /model  Esc Workspace  ^O tools  ^T Inspector  ↑↓ turn  ^C quit"
+                    )
+                } else {
+                    format!("{action}  /model  Esc Workspace  ^T Inspector  ^C quit")
+                }
             };
             f.render_widget(Paragraph::new(help), bar);
             let draft = Paragraph::new(format!("> {}▏", v.input));
@@ -376,7 +505,7 @@ fn upgrade_line_keeps_session_draft_and_quit_visible() {
     client.view.input = "draft".into();
     client.view.turn = 17;
     client.upgrade = Some("0.1.0+abc1234.dirty".into());
-    for (width, height) in [(72, 24), (80, 24), (100, 30)] {
+    for (width, height) in [(60, 20), (72, 24), (80, 24), (100, 30)] {
         let mut term = ratatui::Terminal::new(TestBackend::new(width, height)).unwrap();
         term.draw(|f| client.draw(f)).unwrap();
         let rows: Vec<String> = term
@@ -386,7 +515,13 @@ fn upgrade_line_keeps_session_draft_and_quit_visible() {
             .chunks(width as usize)
             .map(|r| r.iter().map(|c| c.symbol()).collect())
             .collect();
-        assert!(rows[0].contains("Session 3  ·  turn 17  ·  sim"));
+        if width == 60 {
+            assert!(rows[0].contains("Session 3 idle"));
+        } else {
+            assert!(rows[0].contains("Session 3  ·  turn 17  ·  sim"));
+        }
+        assert!(rows[rows.len() - 3].contains("^C quit"));
+        assert!(rows[rows.len() - 2].contains("> draft▏"));
         if width < 80 {
             assert_eq!(
                 rows.last().unwrap().trim_end(),
@@ -394,8 +529,6 @@ fn upgrade_line_keeps_session_draft_and_quit_visible() {
             );
             continue;
         }
-        assert!(rows[rows.len() - 3].contains("^C quit"));
-        assert!(rows[rows.len() - 2].contains("> draft▏"));
         assert_eq!(
             rows.last().unwrap().trim_end(),
             "smiddy upgraded to 0.1.0+abc1234.dirty; press Ctrl+R to reload this window"

@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(test)]
+mod layout_tests;
 mod reload;
 pub use reload::reload;
 mod workspace;
@@ -34,6 +36,7 @@ struct View {
     error: String,
     cursor: i64,
     busy: bool,
+    status: &'static str,
     turn: i64,
 }
 impl View {
@@ -110,7 +113,18 @@ impl View {
                 self.inspector.append(&e)?;
                 let p = &e["payload"];
                 let text = p["text"].as_str().unwrap_or_default();
-                match e["event"].as_str().unwrap_or_default() {
+                let kind = e["event"].as_str().unwrap_or_default();
+                // Inspector can stay open while a turn completes, without polling attention.
+                if kind == "user" {
+                    self.status = "running";
+                } else if kind == "agent_paused" {
+                    self.status = "paused";
+                } else if self.status != "uncertain"
+                    && let Some((status, _)) = log::Log::outcome(kind, p)
+                {
+                    self.status = status;
+                }
+                match kind {
                     "upgrade_rejected" => self
                         .history
                         .push_str(&format!("Upgrade rejected: {text}\n")),

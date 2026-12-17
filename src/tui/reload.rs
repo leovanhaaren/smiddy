@@ -84,6 +84,9 @@ impl Window {
 fn handoff(nonce: u128) -> String {
     format!("reload-{}-{nonce}.json", std::process::id())
 }
+pub(super) const REMOVE: &str = "Remove private draft file: ";
+pub(super) const RECOVER: &str = "Reload failed; recover drafts in runtime/";
+
 pub fn reload(paths: Paths, nonce: u128) -> Result<()> {
     let name = handoff(nonce);
     let path = paths.runtime.join(&name);
@@ -105,7 +108,7 @@ pub fn reload(paths: Paths, nonce: u128) -> Result<()> {
     let mut client = match restored {
         Ok(mut client) => {
             if fs::remove_file(&path).is_err() {
-                client.notice = format!("Remove private draft file: {name}");
+                client.notice = format!("{REMOVE}{name}");
             }
             client
         }
@@ -119,7 +122,7 @@ pub fn reload(paths: Paths, nonce: u128) -> Result<()> {
                     path.display()
                 )
             })?;
-            client.notice = format!("Reload failed; recover drafts in runtime/{name}");
+            client.notice = format!("{RECOVER}{name}");
             client
         }
     };

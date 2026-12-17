@@ -265,7 +265,7 @@ impl Inspector {
         }
         Ok(())
     }
-    pub fn draw(&self, f: &mut Frame, area: ratatui::layout::Rect, session: i64) {
+    pub fn draw(&self, f: &mut Frame, area: ratatui::layout::Rect, session: i64, status: &str) {
         let [title, tree, detail, hint] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Percentage(45),
@@ -278,10 +278,28 @@ impl Inspector {
         } else {
             "paused"
         };
-        f.render_widget(
-            Paragraph::new(format!("Inspector  session {session}  {mode}")),
-            title,
-        );
+        let mut heading = format!("Inspector  session {session}  {mode}");
+        if title.width < 100 {
+            heading.push_str(&format!("  ·  {status}"));
+            if ratatui::text::Line::from(heading.as_str()).width() > title.width as usize {
+                heading = format!("Inspector  {status}  {mode}");
+                if heading.len() > title.width as usize {
+                    heading = format!("Inspector  {status}");
+                }
+            }
+        }
+        f.render_widget(Paragraph::new(heading), title);
+        // Keep navigation and back; abbreviate open and drop paging.
+        let help = if hint.width >= 100 {
+            "↑↓ move   →/Enter open   ← fold   PgUp/PgDn detail   End live   Esc back"
+        } else if hint.width >= 76 {
+            "↑↓ move  →/Enter open  ← fold  PgUp/PgDn detail  End live  Esc back  ^C quit"
+        } else {
+            "↑↓ move  → open  ← fold  End live  Esc back  ^C quit"
+        };
+        if self.selected.is_some() || hint.width < 100 {
+            f.render_widget(Paragraph::new(help), hint);
+        }
         let Some(selected) = self.selected else {
             f.render_widget(Paragraph::new("No turns yet. Esc back"), tree);
             return;
@@ -333,11 +351,5 @@ impl Inspector {
             .line_count(detail.width)
             .saturating_sub(detail.height as usize);
         f.render_widget(p.scroll((max.min(self.scroll as usize) as u16, 0)), detail);
-        f.render_widget(
-            Paragraph::new(
-                "↑↓ move   →/Enter open   ← fold   PgUp/PgDn detail   End live   Esc back",
-            ),
-            hint,
-        );
     }
 }
