@@ -173,17 +173,6 @@ fn submit(paths: &Paths, db: &Shared, session: i64, p: &Value) -> Result<i64> {
         );
     }
     let turn = last + 1;
-    drop(log);
-    let hooks = (config["name"] != "claude-code").then(|| plugins::before(session, turn, 1));
-    let log = database(db)?;
-    if let Some((owner, existing)) = existing_request(&log, id)? {
-        ensure!(owner == session, "request_id belongs to another session");
-        return Ok(existing);
-    }
-    ensure!(
-        log.head(session)?.0 == last,
-        "session changed while preparing request"
-    );
     let tx = log.0.unchecked_transaction()?;
     if p["seen_turn"] == last && !log.uncertain(session)? {
         log.handle(session, last)?;
@@ -200,16 +189,13 @@ fn submit(paths: &Paths, db: &Shared, session: i64, p: &Value) -> Result<i64> {
     } else {
         agent::intent(&log, session, paths, &config, &system, &cwd)?
     };
-    if let Some(hooks) = hooks {
-        hooks.apply(&log, &mut intent)?;
-    }
-    log.record(
-        session,
-        (turn, 1, 1),
-        None,
-        "attempt_started",
-        intent.clone(),
-    )?;
+    let kind = if config["name"] != "claude-code" && plugins::needs_preparation() {
+        intent["preparing"] = json!(true);
+        "request_preparing"
+    } else {
+        "attempt_started"
+    };
+    log.record(session, (turn, 1, 1), None, kind, intent.clone())?;
     tx.commit()?;
     agent::launch(db, session, (turn, 1, 1), intent, None);
     Ok(turn)
@@ -365,14 +351,7 @@ pub fn serve(paths: Paths) -> Result<()> {
     if env::var_os("SMIDDY_BENCH_COMMITS").is_some() {
         bench::workspace::instrument();
     }
-    if plugins::reload(&paths, &db).is_err() {
-        plugins::diagnostic(
-            &db,
-            1,
-            "plugin_disabled",
-            json!({"text":"Invalid plugins.toml; fix and reload"}),
-        )?;
-    }
+    plugins::initialize(&paths, &db)?;
     agent::recover(&db)?;
     let paths = Arc::new(paths);
     for stream in UnixListener::bind(paths.socket())?.incoming() {

@@ -116,7 +116,7 @@ impl View {
                         self.turn_starts.push(self.history.len());
                         self.history.push_str(&format!("you: {text}\n"));
                     }
-                    "attempt_started" => {
+                    "request_preparing" | "attempt_started" => {
                         self.claude = p["claude"].is_string();
                         self.claude_message.clear();
                         self.running = false;

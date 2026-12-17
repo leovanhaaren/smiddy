@@ -25,14 +25,16 @@ fn bad_observers_are_disabled_while_turn_and_healthy_observer_continue() {
             "if method!='hello': result={'seen':p['seq']}",
         );
     assert_eq!(reload(&h, &config)["timeout_ms"], 1000);
-    let start = Instant::now();
     native::submit(&h);
     native::until(|| records(&h, "plugin_disabled").len() == 3);
-    assert!(
-        start.elapsed() < Duration::from_millis(1300),
-        "1s deadline + scheduling and observation allowance"
-    );
     let failures = records(&h, "plugin_disabled");
+    let start = records(&h, "user")[0]["ts"].as_i64().unwrap();
+    for failure in &failures {
+        assert!(
+            failure["ts"].as_i64().unwrap() - start < 1_300_000,
+            "1s deadline + 300ms scheduling allowance"
+        );
+    }
     for (name, reason) in [
         ("stall", "timeout"),
         ("crash", "exited"),
@@ -59,6 +61,65 @@ fn bad_observers_are_disabled_while_turn_and_healthy_observer_continue() {
     });
 }
 #[test]
+fn stalled_request_hook_does_not_hold_submission_or_cancel() {
+    let h = Home::new();
+    h.status();
+    let config = external(
+        &h,
+        "block",
+        r#"if method=='hello': result={'before_request':True}
+    else: time.sleep(60)"#,
+    );
+    reload(&h, &config);
+    let start = Instant::now();
+    native::submit(&h);
+    assert!(start.elapsed() < Duration::from_millis(700));
+    assert_eq!(h.rpc("attach", json!({}))["kind"], "request_preparing");
+    assert_eq!(records(&h, "user").len(), 1);
+    h.rpc("cancel", json!({"turn":1}));
+    native::until(|| records(&h, "plugin_disabled").len() == 1);
+    assert!(records(&h, "attempt_started").is_empty());
+    assert_eq!(h.rpc("attach", json!({}))["kind"], "turn_cancelled");
+    reload(&h, &config);
+    h.rpc(
+        "submit",
+        json!({"provider":"sim","text":"again","request_id":"two"}),
+    );
+    native::until(|| records(&h, "attempt_settled").len() == 1);
+    assert_eq!(records(&h, "attempt_started").len(), 1);
+    assert_eq!(records(&h, "plugin_disabled").len(), 2);
+}
+#[test]
+fn crash_before_first_request_recovers_the_accepted_turn_once() {
+    let h = Home::new();
+    let pid = h.status();
+    let config = external(
+        &h,
+        "block",
+        r#"if method=='hello': result={'before_request':True}
+    else:
+        open('waiting','w').close()
+        sys.stdin.read()"#,
+    );
+    reload(&h, &config);
+    native::submit(&h);
+    native::until(|| h.0.join(".config/waiting").exists());
+    native::kill(pid);
+    fs::write(h.0.join(".config/plugins.toml"), "").unwrap();
+    native::restart(&h);
+    native::until(|| records(&h, "attempt_settled").len() == 1);
+    native::submit(&h);
+    for kind in [
+        "user",
+        "request_preparing",
+        "attempt_started",
+        "attempt_settled",
+    ] {
+        assert_eq!(records(&h, kind).len(), 1);
+    }
+    assert!(records(&h, "attempt_interrupted").is_empty());
+}
+#[test]
 fn exact_oldest_loss_and_command_survives_full_queue() {
     let h = Home::new();
     h.status();
@@ -71,9 +132,14 @@ fn exact_oldest_loss_and_command_survives_full_queue() {
         with open('seen','a') as f: print(p['seq'],file=f)
         while not os.path.exists('release'): time.sleep(0.005)"#,
     );
+    let barrier = external(
+        &h,
+        "barrier",
+        "if method!='hello' and p['event']=='attempt_settled': open('published','w').close()",
+    );
     reload(
         &h,
-        &format!("timeout_ms=3000\nqueue_capacity=2\n{observer}"),
+        &format!("timeout_ms=3000\nqueue_capacity=2\n{observer}{barrier}"),
     );
     native::script(
         &h,
@@ -88,6 +154,7 @@ fn exact_oldest_loss_and_command_survives_full_queue() {
         .spawn()
         .unwrap();
     let events = native::done(&h);
+    native::until(|| h.0.join(".config/published").exists());
     assert!(command.try_wait().unwrap().is_none());
     fs::write(h.0.join(".config/release"), "").unwrap();
     let out = command.wait_with_output().unwrap();

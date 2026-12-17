@@ -64,7 +64,8 @@ impl Log {
                             "recorded deltas disagree with settlement"
                         );
                     }
-                    "plugin_disabled"
+                    "request_preparing"
+                    | "plugin_disabled"
                     | "plugin_dropped"
                     | "plugin_record"
                     | "turn_cancelled"

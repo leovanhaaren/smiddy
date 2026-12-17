@@ -13,8 +13,7 @@ mod external;
 mod worker;
 use worker::Handle;
 
-pub const DEFAULTS: &str =
-    "timeout_ms = 1000\nqueue_capacity = 64\n# [[plugin]]\n# name = 'audit'\n# builtin = 'audit'\n";
+pub const DEFAULTS: &str = "# Bound local waits to 1 s; buffer several seconds of one stream.\ntimeout_ms = 1000\nqueue_capacity = 64\n# [[plugin]]\n# name = 'audit'\n# builtin = 'audit'\n";
 
 #[derive(Clone, Copy)]
 struct Limits {
@@ -139,11 +138,11 @@ impl Plugin for Audit {
 }
 struct Registry {
     active: Vec<Arc<Handle>>,
-    row: i64,
+    wake: Option<std::sync::mpsc::SyncSender<()>>,
 }
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
     active: Vec::new(),
-    row: 0,
+    wake: None,
 });
 static RELOAD: Mutex<()> = Mutex::new(());
 fn handles() -> Vec<Arc<Handle>> {
@@ -164,9 +163,26 @@ pub fn stop() {
         h.stop()
     }
 }
+pub fn initialize(paths: &Paths, db: &Shared) -> Result<()> {
+    match config(paths) {
+        Ok((limits, entries)) => {
+            install(paths, db, limits, entries)?;
+            Ok(())
+        }
+        Err(_) => diagnostic(
+            db,
+            1,
+            "plugin_disabled",
+            json!({"text":"Invalid plugins.toml; fix and reload"}),
+        ),
+    }
+}
 pub fn reload(paths: &Paths, db: &Shared) -> Result<Value> {
     let _guard = RELOAD.lock().unwrap();
     let (limits, entries) = config(paths)?;
+    install(paths, db, limits, entries)
+}
+fn install(paths: &Paths, db: &Shared, limits: Limits, entries: Vec<Entry>) -> Result<Value> {
     let mut starting = Vec::new();
     for entry in entries {
         let dir = paths.config.clone();
@@ -197,7 +213,7 @@ pub fn reload(paths: &Paths, db: &Shared) -> Result<Value> {
         }
     }
     let loaded: Vec<_> = active.iter().map(|h| h.name.clone()).collect();
-    let old = {
+    let install = || -> Result<Vec<Arc<Handle>>> {
         let log = database(db)?;
         let row = log
             .0
@@ -205,9 +221,14 @@ pub fn reload(paths: &Paths, db: &Shared) -> Result<Value> {
                 r.get(0)
             })?;
         let mut reg = REGISTRY.lock().unwrap();
-        reg.row = row;
-        std::mem::replace(&mut reg.active, active)
+        reg.wake = subscribe(paths, &active, row)?;
+        Ok(std::mem::replace(&mut reg.active, active.clone()))
     };
+    let old = install().inspect_err(|_| {
+        for h in &active {
+            h.stop()
+        }
+    })?;
     for h in old {
         h.stop()
     }
@@ -241,18 +262,48 @@ pub fn diagnostic(db: &Shared, session: i64, kind: &str, p: Value) -> Result<()>
 }
 // Only live, committed application events. Never feed observer diagnostics back
 // into queues (in particular, a dropped-event notice cannot itself cause loss).
-pub fn publish(log: &Log) -> Result<()> {
-    let mut reg = REGISTRY.lock().unwrap();
-    if !reg.active.iter().any(|h| h.observes()) {
-        return Ok(());
+pub fn wake() {
+    if let Some(tx) = &REGISTRY.lock().unwrap().wake {
+        // A pending wake already covers this commit. SQLite holds the backlog.
+        let _ = tx.try_send(());
     }
-    let mut stmt = log
-        .0
-        .prepare_cached("SELECT session_id,seq FROM events WHERE rowid>? AND kind NOT GLOB 'plugin_*' AND session_id IN (SELECT id FROM live_sessions) ORDER BY rowid")?;
-    let mut rows = stmt.query([reg.row])?;
+}
+fn subscribe(
+    paths: &Paths,
+    active: &[Arc<Handle>],
+    mut cursor: i64,
+) -> Result<Option<std::sync::mpsc::SyncSender<()>>> {
+    let observers: Vec<_> = active.iter().filter(|h| h.observes()).cloned().collect();
+    if observers.is_empty() {
+        return Ok(None);
+    }
+    let log = Log(rusqlite::Connection::open_with_flags(
+        paths.data.join("events.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    thread::Builder::new().spawn(move || {
+        while rx.recv().is_ok() {
+            if !observers.iter().any(|h| h.enabled()) {
+                break;
+            }
+            if publish(&log, &observers, &mut cursor).is_err() {
+                eprintln!("could not publish plugin events")
+            }
+        }
+    })?;
+    Ok(Some(tx))
+}
+fn publish(log: &Log, observers: &[Arc<Handle>], cursor: &mut i64) -> Result<()> {
+    let mut stmt=log.0.prepare_cached("SELECT rowid,session_id,seq,kind NOT GLOB 'plugin_*' AND session_id IN (SELECT id FROM live_sessions) FROM events WHERE rowid>? ORDER BY rowid")?;
+    let mut rows = stmt.query([*cursor])?;
     while let Some(row) = rows.next()? {
-        let session = row.get(0)?;
-        let mut event = log.next(session, row.get::<_, i64>(1)? - 1)?;
+        *cursor = row.get(0)?;
+        if !row.get::<_, bool>(3)? {
+            continue;
+        }
+        let session = row.get(1)?;
+        let mut event = log.next(session, row.get::<_, i64>(2)? - 1)?;
         if event["event"] == "attempt_settled"
             && let Some(id) = event["payload"]["blob_id"].as_str()
         {
@@ -260,18 +311,16 @@ pub fn publish(log: &Log) -> Result<()> {
             event["has_calls"] = json!(payload["calls"].is_array());
         }
         let event = Arc::new(event);
-        for h in &reg.active {
-            if h.observes() {
-                h.notify(event.clone())
-            }
+        for h in observers {
+            h.notify(event.clone())
         }
     }
-    reg.row = log
-        .0
-        .query_row("SELECT coalesce(max(rowid),0) FROM events", [], |r| {
-            r.get(0)
-        })?;
     Ok(())
+}
+pub fn needs_preparation() -> bool {
+    handles()
+        .iter()
+        .any(|h| h.enabled() && (h.info["before_request"] == true || h.info["tools"].is_object()))
 }
 
 #[derive(Default)]

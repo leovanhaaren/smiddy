@@ -20,6 +20,7 @@ pub fn external(h: &Home, name: &str, body: &str) -> String {
             r#"
 import sys,json,time,os
 assert not any(k.endswith('_API_KEY') for k in os.environ)
+assert 'SMIDDY_HOME' not in os.environ
 for line in sys.stdin:
     req = json.loads(line)
     assert req['v']==1

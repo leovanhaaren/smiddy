@@ -5,6 +5,22 @@ use common::Home;
 use plugins::*;
 use serde_json::json;
 #[test]
+fn duplicate_commands_do_not_shadow_another_plugin() {
+    let h = Home::new();
+    h.status();
+    let config = external(
+        &h,
+        "duplicate",
+        "if method=='hello': result['commands']=['ping','ping']",
+    ) + &external(
+        &h,
+        "valid",
+        "if method=='hello': result['commands']=['ping']\n    else: result='pong'",
+    );
+    assert_eq!(reload(&h, &config)["loaded"], json!(["valid"]));
+    assert_eq!(cli(&h, &["plugins", "run", "ping", ""]), "pong");
+}
+#[test]
 fn rejects_bad_hello_and_uncorrelated_or_malformed_reply() {
     let h = Home::new();
     let pid = h.status();

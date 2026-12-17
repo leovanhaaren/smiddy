@@ -23,7 +23,7 @@ impl Reply {
 struct Queue {
     events: VecDeque<Arc<Value>>,
     requests: VecDeque<Request>,
-    dropped: u64,
+    dropped: std::collections::BTreeMap<i64, u64>,
     stopped: bool,
     started: u64,
     acknowledged: u64,
@@ -52,7 +52,9 @@ fn validate_info(info: &Value) -> Result<()> {
                 }
             }
             "commands" => {
+                let mut commands = BTreeSet::new();
                 for name in value.as_array().context("invalid commands")? {
+                    ensure!(commands.insert(name.as_str()), "duplicate command");
                     ensure!(name.as_str().is_some_and(identifier), "invalid command");
                 }
             }
@@ -63,17 +65,15 @@ fn validate_info(info: &Value) -> Result<()> {
 }
 pub fn start(entry: Entry, limits: Limits, dir: PathBuf) -> Result<(Arc<Handle>, Box<dyn Plugin>)> {
     let (mut plugin, interrupt): (Box<dyn Plugin>, _) = if entry.argv.is_empty() {
-        {
-            let description = fs::read_to_string(dir.join("tools/audit_echo.md"))?;
-            agent::check_secret(&json!(description))?;
-            (
-                Box::new(Audit {
-                    description,
-                    ..Audit::default()
-                }),
-                None,
-            )
-        }
+        let description = fs::read_to_string(dir.join("tools/audit_echo.md"))?;
+        agent::check_secret(&json!(description))?;
+        (
+            Box::new(Audit {
+                description,
+                ..Audit::default()
+            }),
+            None,
+        )
     } else {
         let external = external::External::spawn(&entry.argv, dir)?;
         let interrupt = external.interrupt()?;
@@ -99,10 +99,15 @@ impl Handle {
     pub fn names(&self) -> BTreeSet<String> {
         let mut names = BTreeSet::new();
         if let Some(tools) = self.info["tools"].as_object() {
-            names.extend(tools.keys().cloned());
+            names.extend(tools.keys().map(|name| format!("tool:{name}")));
         }
         if let Some(commands) = self.info["commands"].as_array() {
-            names.extend(commands.iter().map(Value::to_string));
+            names.extend(
+                commands
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|name| format!("command:{name}")),
+            );
         }
         names
     }
@@ -121,9 +126,12 @@ impl Handle {
         if q.stopped {
             return;
         }
-        if q.events.len() == self.limits.capacity {
-            q.events.pop_front();
-            q.dropped += 1;
+        if q.events.len() == self.limits.capacity
+            && let Some(event) = q.events.pop_front()
+        {
+            *q.dropped
+                .entry(event["session"].as_i64().unwrap_or(1))
+                .or_default() += 1;
         }
         q.events.push_back(event);
         self.wake.notify_one();
@@ -181,10 +189,10 @@ impl Handle {
     }
     fn loss(&self, db: &Shared) -> Result<()> {
         let dropped = std::mem::take(&mut self.queue.lock().unwrap().dropped);
-        if dropped > 0 {
+        for (session, dropped) in dropped {
             diagnostic(
                 db,
-                1,
+                session,
                 "plugin_dropped",
                 json!({"plugin":self.name,"count":dropped,"capacity":self.limits.capacity}),
             )?;
@@ -202,7 +210,10 @@ impl Handle {
             if let Some(r) = q.requests.pop_front() {
                 drop(q);
                 *session = r.params["session"].as_i64().unwrap_or(1);
-                ensure!(Instant::now() < r.deadline, "timeout");
+                // The caller has timed out. No exchange ran; the plugin is still usable.
+                if Instant::now() >= r.deadline {
+                    continue;
+                }
                 let value = plugin.call(r.hook, &r.params, r.deadline)?;
                 ensure!(value.is_string(), "expected text result");
                 let _ = r.reply.send(value);

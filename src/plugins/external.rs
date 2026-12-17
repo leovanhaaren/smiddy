@@ -32,9 +32,10 @@ impl External {
             .stdin(Stdio::from(OwnedFd::from(peer.try_clone()?)))
             .stdout(Stdio::from(OwnedFd::from(peer)))
             .stderr(Stdio::null());
-        for (name, _) in env::vars_os() {
-            if name.as_encoded_bytes().ends_with(b"_API_KEY") {
-                cmd.env_remove(name);
+        cmd.env_clear();
+        for name in ["PATH", "HOME", "USER", "LOGNAME", "LANG", "TMPDIR", "SHELL"] {
+            if let Some(value) = env::var_os(name) {
+                cmd.env(name, value);
             }
         }
         Ok(Self {
@@ -55,6 +56,7 @@ impl External {
         let remaining = || {
             deadline
                 .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
                 .context("timeout")
         };
         let mut out = &frame[..];
@@ -112,10 +114,13 @@ impl Plugin for External {
             revents: 0,
         };
         // A single owned descriptor; data outside an exchange is never valid.
-        ensure!(
-            unsafe { libc::poll(&mut fd, 1, 0) } == 0,
-            "unexpected output or exit"
-        );
-        Ok(())
+        loop {
+            let rc = unsafe { libc::poll(&mut fd, 1, 0) };
+            if rc < 0 && std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            ensure!(rc == 0, "unexpected output or exit");
+            return Ok(());
+        }
     }
 }

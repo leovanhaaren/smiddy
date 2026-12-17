@@ -23,8 +23,8 @@ impl std::ops::Deref for Writer<'_> {
 impl Drop for Writer<'_> {
     fn drop(&mut self) {
         // Transactions have committed or rolled back; the next writer cannot overtake us.
-        if self.guard.0.total_changes() != self.changes && plugins::publish(self).is_err() {
-            eprintln!("could not publish plugin events")
+        if self.guard.0.total_changes() != self.changes {
+            plugins::wake()
         }
     }
 }
@@ -129,8 +129,9 @@ fn latest(log: &Log, session: i64, kind: &str) -> Result<Value> {
 }
 pub fn active(log: &Log, session: i64, kind: &str) -> Result<bool> {
     Ok(match kind {
-        "claude_started" | "claude_tool" | "claude_result" | "agent_paused" | "attempt_started"
-        | "chunk_batch" | "tool_started" | "tool_finished" => true,
+        "claude_started" | "claude_tool" | "claude_result" | "agent_paused"
+        | "request_preparing" | "attempt_started" | "chunk_batch" | "tool_started"
+        | "tool_finished" => true,
         "attempt_settled" => latest(log, session, kind)?["calls"].is_array(),
         _ => false,
     })
@@ -166,6 +167,16 @@ fn resume(db: &Shared, log: &Log, session: i64) -> Result<()> {
         [session, cursor],
         |r| r.get(0),
     )?;
+    if kind == "request_preparing" {
+        launch(
+            db,
+            session,
+            (turn, step, n),
+            latest(log, session, &kind)?,
+            None,
+        );
+        return Ok(());
+    }
     let intent = latest(log, session, "attempt_started")?;
     if intent["claude"].is_string() {
         return claude::interrupted(log, session, (turn, step, n));
@@ -270,7 +281,9 @@ pub fn cancel(log: &Log, session: i64, expected: i64) -> Result<()> {
         pos,
         None,
         "turn_cancelled",
-        if latest(log, session, "attempt_started")?["claude"].is_string() {
+        if kind != "request_preparing"
+            && latest(log, session, "attempt_started")?["claude"].is_string()
+        {
             json!({"text":"Claude stopped. Check tool effects before /resume <new prompt>"})
         } else {
             json!({"text":"Stopped"})
@@ -310,6 +323,16 @@ pub fn launch(db: &Shared, session: i64, pos: Position, intent: Value, settled: 
 fn run(job: &Job, mut pos: Position, mut intent: Value, mut settled: Option<Value>) -> Result<()> {
     if intent["claude"].is_string() {
         return claude::run(job, pos, &intent);
+    }
+    if intent["preparing"] == true {
+        let hooks = plugins::before(job.session, pos.0, pos.1);
+        let log = job.lock()?;
+        intent
+            .as_object_mut()
+            .context("missing intent")?
+            .remove("preparing");
+        hooks.apply(&log, &mut intent)?;
+        log.record(job.session, pos, None, "attempt_started", intent.clone())?;
     }
     loop {
         let message = if let Some(done) = settled.take() {
