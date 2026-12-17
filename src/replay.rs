@@ -13,6 +13,7 @@ impl Log {
             self.blob(&json!({"name":"sim","source":source,"source_cursor":end}).to_string())?;
         let mut after = 0;
         let mut response = Response::default();
+        let mut registered = Value::Null;
         while after < end {
             let events = self.page(source, after, end)?;
             ensure!(!events.is_empty(), "missing source events");
@@ -39,6 +40,7 @@ impl Log {
                         response = Response::default();
                     }
                     "attempt_started" => {
+                        registered = payload["plugin_tools"].clone();
                         let system = payload["system"].as_str().context("missing system")?;
                         let context = &payload["context"];
                         ensure!(
@@ -56,13 +58,16 @@ impl Log {
                     "claude_started" | "claude_tool" | "claude_result" | "claude_uncertain" => {}
                     "attempt_settled" if payload["claude"].is_string() => {}
                     "attempt_settled" => {
-                        let message = std::mem::take(&mut response).finish()?;
+                        let message = std::mem::take(&mut response).finish(&registered)?;
                         ensure!(
                             payload == message,
                             "recorded deltas disagree with settlement"
                         );
                     }
-                    "turn_cancelled"
+                    "plugin_disabled"
+                    | "plugin_dropped"
+                    | "plugin_record"
+                    | "turn_cancelled"
                     | "agent_paused"
                     | "turn_failed"
                     | "attempt_interrupted"

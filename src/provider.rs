@@ -21,6 +21,8 @@ pub fn defaults(paths: &Paths) -> Result<()> {
             "config.toml",
             "provider = \"explabs\"\nretry_cap = 2\nmax_steps = 50\nsim_speed = 1\n",
         ),
+        ("plugins.toml", plugins::DEFAULTS),
+        ("tools/audit_echo.md", "Echo the supplied text."),
         ("providers.toml", include_str!("../providers.toml")),
         ("prompts/system.md", "You are a helpful coding assistant.\n"),
     ] {
@@ -274,10 +276,10 @@ impl Response {
         }
         Ok(())
     }
-    pub fn finish(self) -> Result<Value> {
-        self.finish_with(tools::validate)
+    pub fn finish(self, registered: &Value) -> Result<Value> {
+        self.finish_with(|name, args| plugins::validate(registered, name, args))
     }
-    fn finish_with(self, validate: fn(&str, &Value) -> Result<()>) -> Result<Value> {
+    fn finish_with(self, validate: impl Fn(&str, &Value) -> Result<()>) -> Result<Value> {
         let stop = self.finish_reason.as_deref();
         ensure!(
             !self.router || stop != Some("stop") || !self.text.trim().is_empty(),

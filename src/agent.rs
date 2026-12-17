@@ -10,8 +10,30 @@ use std::{
 pub mod claude;
 type Position = (i64, i64, i64);
 pub type Shared = Arc<Mutex<Log>>;
-pub fn database(db: &Shared) -> Result<std::sync::MutexGuard<'_, Log>> {
+pub struct Writer<'a> {
+    guard: std::sync::MutexGuard<'a, Log>,
+    changes: u64,
+}
+impl std::ops::Deref for Writer<'_> {
+    type Target = Log;
+    fn deref(&self) -> &Log {
+        &self.guard
+    }
+}
+impl Drop for Writer<'_> {
+    fn drop(&mut self) {
+        // Transactions have committed or rolled back; the next writer cannot overtake us.
+        if self.guard.0.total_changes() != self.changes && plugins::publish(self).is_err() {
+            eprintln!("could not publish plugin events")
+        }
+    }
+}
+pub fn database(db: &Shared) -> Result<Writer<'_>> {
     db.lock()
+        .map(|guard| Writer {
+            changes: guard.0.total_changes(),
+            guard,
+        })
         .map_err(|_| anyhow::anyhow!("event writer unavailable; run smiddy daemon restart"))
 }
 
@@ -134,7 +156,7 @@ pub fn recover(db: &Shared) -> Result<()> {
 fn resume(db: &Shared, log: &Log, session: i64) -> Result<()> {
     let (turn, n, mut kind, cursor) = log.head(session)?;
     if kind == "agent_paused" {
-        kind=log.0.query_row("SELECT kind FROM events WHERE session_id=? AND kind!='agent_paused' ORDER BY seq DESC LIMIT 1",[session],|r|r.get(0))?;
+        kind=log.0.query_row("SELECT kind FROM events WHERE session_id=? AND kind!='agent_paused' AND kind NOT GLOB 'plugin_*' ORDER BY seq DESC LIMIT 1",[session],|r|r.get(0))?;
     }
     if !active(log, session, &kind)? {
         return Ok(());
@@ -193,7 +215,7 @@ struct Job {
     turn: i64,
 }
 impl Job {
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Log>> {
+    fn lock(&self) -> Result<Writer<'_>> {
         let log = database(&self.db)?;
         let (turn, _, kind, _) = log.head(self.session)?;
         ensure!(
@@ -260,7 +282,7 @@ pub fn cancel(log: &Log, session: i64, expected: i64) -> Result<()> {
 
 fn pause(log: &Log, session: i64) -> Result<()> {
     let (pos, kind): (Position, String) = log.0.query_row(
-        "SELECT turn,step,attempt,kind FROM events WHERE session_id=? ORDER BY seq DESC LIMIT 1",
+        "SELECT turn,step,attempt,kind FROM events WHERE session_id=? AND kind NOT GLOB 'plugin_*' ORDER BY seq DESC LIMIT 1",
         [session],
         |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?)),
     )?;
@@ -331,7 +353,7 @@ fn run(job: &Job, mut pos: Position, mut intent: Value, mut settled: Option<Valu
             if tools::stopping() {
                 return Ok(());
             }
-            run_tool(job, pos, cwd, call)?;
+            run_tool(job, pos, cwd, call, &intent["plugin_tools"])?;
         }
         if tools::stopping() {
             return Ok(());
@@ -350,6 +372,10 @@ fn run(job: &Job, mut pos: Position, mut intent: Value, mut settled: Option<Valu
             );
         }
         pos = (pos.0, pos.1 + 1, 1);
+        drop(log);
+        let hooks = plugins::before(job.session, pos.0, pos.1);
+        let log = job.lock()?;
+        hooks.apply(&log, &mut intent)?;
         intent["context"] = json!(log.context(job.session)?);
         log.record(job.session, pos, None, "attempt_started", intent.clone())?;
     }
@@ -361,7 +387,7 @@ fn tool_state(log: &Log, session: i64, pos: Position, id: &str) -> Result<(bool,
              FROM events WHERE session_id=? AND turn=? AND step=? AND attempt=? AND call_id=?",
             (session,pos.0,pos.1,pos.2,id),|r|Ok((r.get(0)?,r.get(1)?)))?)
 }
-fn run_tool(job: &Job, pos: Position, cwd: &Path, call: &Value) -> Result<()> {
+fn run_tool(job: &Job, pos: Position, cwd: &Path, call: &Value, registered: &Value) -> Result<()> {
     let name = call["name"].as_str().context("missing name")?;
     let id = call["id"].as_str().context("missing call id")?;
     let args = &call["args"];
@@ -395,15 +421,21 @@ fn run_tool(job: &Job, pos: Position, cwd: &Path, call: &Value) -> Result<()> {
     let (mut result, mut failed) = if started && !safe {
         (tools::UNKNOWN.to_owned(), true)
     } else {
-        tools::execute(cwd, name, args, || job.lock().is_err())
-            .unwrap_or_else(|e| (format!("error: {e}"), true))
+        if let Some(owner) = registered[name]["owner"].as_str() {
+            plugins::tool(owner, name, args, job.session).map(|result| (result, false))
+        } else {
+            tools::execute(cwd, name, args, || job.lock().is_err())
+        }
+        .unwrap_or_else(|e| (format!("error: {e}"), true))
     };
     tools::boundary("effect");
     if check_secret(&json!(result)).is_err() {
         result = "error: credential in tool output".into();
         failed = true;
     }
-    let attention = started && !safe || name == "bash" && result == tools::UNKNOWN;
+    let attention = started && !safe
+        || name == "bash" && result == tools::UNKNOWN
+        || !registered[name].is_null() && failed && result.ends_with(tools::UNKNOWN);
     job.lock()?.record(
         job.session,
         pos,
@@ -427,6 +459,7 @@ fn consume(job: &Job, pos: Position, intent: &Value) -> Result<Value> {
                 )?);
             }
         }
+        plugins::schemas(&intent["plugin_tools"], &mut tools);
         let config = load(&log, &intent["config"])?;
         if let Some(name) = config["auth_env"].as_str() {
             protect(name);
@@ -486,7 +519,7 @@ fn consume(job: &Job, pos: Position, intent: &Value) -> Result<Value> {
         .join()
         .map_err(|_| anyhow::anyhow!("provider stopped"))??;
 
-    let message = reply.finish()?;
+    let message = reply.finish(&intent["plugin_tools"])?;
     ensure!(
         message["calls"].is_null() || intent["cwd"].is_string(),
         "tools were not requested"

@@ -109,6 +109,9 @@ impl View {
                 let p = &e["payload"];
                 let text = p["text"].as_str().unwrap_or_default();
                 match e["event"].as_str().unwrap_or_default() {
+                    "plugin_disabled" => {
+                        self.history.push_str(&format!("plugin_disabled: {text}\n"))
+                    }
                     "user" => {
                         self.turn_starts.push(self.history.len());
                         self.history.push_str(&format!("you: {text}\n"));

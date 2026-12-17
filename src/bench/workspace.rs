@@ -74,7 +74,13 @@ fn seed(home: &std::path::Path, n: usize, idle: usize) -> Result<()> {
     write("attempt_settled", json!({"text":"ready"}))?;
     Ok(())
 }
-fn measure(home: &std::path::Path, n: usize, idle: usize, client: &mut Child) -> Result<Value> {
+fn measure(
+    home: &std::path::Path,
+    n: usize,
+    idle: usize,
+    client: &mut Child,
+    mode: Option<&str>,
+) -> Result<Value> {
     let mut input = client.stdin.take().context("missing stdin")?;
     let mut lines = BufReader::new(client.stdout.take().context("missing stdout")?).lines();
     let mut frame = |key: Option<&str>, expected: &str| -> Result<f64> {
@@ -121,6 +127,7 @@ fn measure(home: &std::path::Path, n: usize, idle: usize, client: &mut Child) ->
         Ok(())
     };
     check(&mut wire)?;
+    let before = check_plugin(&mut wire, mode)?;
     wire.call("commit_samples", json!({}))?;
     let start = Instant::now();
     let (a, b) = (usage(client.id())?.0, usage(daemon)?.0);
@@ -170,6 +177,13 @@ fn measure(home: &std::path::Path, n: usize, idle: usize, client: &mut Child) ->
     let (da, dr) = usage(daemon)?;
     let secs = start.elapsed().as_secs_f64();
     check(&mut wire)?;
+    let after = check_plugin(&mut wire, mode)?;
+    if mode == Some("healthy") {
+        ensure!(
+            after[0]["acknowledged"].as_u64() > before[0]["acknowledged"].as_u64(),
+            "observer not progressing"
+        );
+    }
     ensure!(!blocked.is_null(), "no blocked writer samples");
     // Do not drain even the handshake. A peer close must make a write fail.
     let err = slow
@@ -198,6 +212,87 @@ fn measure(home: &std::path::Path, n: usize, idle: usize, client: &mut Child) ->
         "commit_baseline":baseline,"commit_nonreader":blocked,"disconnected":true}),
     )
 }
+fn check_plugin(w: &mut Wire, mode: Option<&str>) -> Result<Value> {
+    let Some(mode) = mode else {
+        return Ok(Value::Null);
+    };
+    let samples = w.call("plugin_samples", json!({}))?;
+    let s = &samples[0];
+    ensure!(
+        match mode {
+            "none" => samples == json!([]),
+            "healthy" => s["enabled"] == true && s["acknowledged"].as_u64().unwrap_or_default() > 0,
+            _ => s["enabled"] == true && s["started"] == 1 && s["acknowledged"] == 0,
+        },
+        "invalid {mode} observer state: {samples}"
+    );
+    Ok(samples)
+}
+pub fn observer(mode: &str) -> Result<()> {
+    for line in std::io::stdin().lock().lines() {
+        let r: Value = serde_json::from_str(&line?)?;
+        let result = if r["method"] == "hello" {
+            json!({"on_event":true})
+        } else {
+            if mode == "stalled" {
+                thread::sleep(Duration::from_secs(60));
+            }
+            Value::Null
+        };
+        println!("{}", json!({"v":1,"id":r["id"],"result":result}));
+        std::io::stdout().flush()?;
+    }
+    Ok(())
+}
+pub fn plugins() -> Result<()> {
+    let mut levels = json!({});
+    let mut metrics = json!({});
+    let mut baseline = 0.;
+    for (i, mode) in ["none", "healthy", "stalled"].into_iter().enumerate() {
+        isolated(i, |home| {
+            seed(home, 4, 200)?;
+            let dir = home.join(".config");
+            fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            if mode != "none" {
+                let command = json!([env::current_exe()?, "bench", "observer", mode]);
+                fs::write(
+                    dir.join("plugins.toml"),
+                    format!("timeout_ms=30000\n[[plugin]]\nname='observer'\ncommand={command}\n"),
+                )?;
+            }
+            let mut client = command(home)?
+                .args(["--provider", "sim"])
+                .env("SMIDDY_KEYS", "1")
+                .env("SMIDDY_BENCH_COMMITS", "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let result = measure(home, 4, 200, &mut client, Some(mode));
+            if result.is_err() {
+                let _ = client.kill();
+            }
+            let status = client.wait()?;
+            let mut level = result?;
+            ensure!(status.success(), "client failed");
+            let p95 = level["typing_ms_p95"]
+                .as_f64()
+                .context("missing typing p95")?;
+            if mode == "none" {
+                baseline = p95;
+            }
+            metrics[format!("{mode}_typing_ms_p95")] = json!(p95);
+            level["change_pct"] = json!(100. * (p95 / baseline - 1.));
+            level["within_provisional_10pct"] = json!(p95 <= baseline * 1.10);
+            levels[mode] = level;
+            Ok(())
+        })?;
+    }
+    println!(
+        "{}",
+        json!({"build_id":format!("{:x}",Sha256::digest(fs::read(env::current_exe()?)?)),"machine":machine(),"idle":200,"samples_per_level":COUNT,"timeout_ms":30000,"levels":levels,"metrics":metrics,"budgets":{"s4_typing_ms_p95":null},"evaluation":"TBD: pass on complete report; compare within run"})
+    );
+    Ok(())
+}
 pub fn run(streams: &str, idle: usize) -> Result<()> {
     ensure!((2..=1000).contains(&idle), "expected 2..1000 idle sessions");
     let mut levels = Vec::new();
@@ -219,7 +314,7 @@ pub fn run(streams: &str, idle: usize) -> Result<()> {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()?;
-            let result = measure(home, n, idle, &mut client);
+            let result = measure(home, n, idle, &mut client, None);
             if result.is_err() {
                 let _ = client.kill();
             }

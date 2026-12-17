@@ -39,7 +39,9 @@ impl Inspector {
                 self.path[depth] = n;
                 self.ancestors[depth] = self.nodes.len();
                 if depth == 0 {
-                    self.turns.push(self.nodes.len());
+                    if n > 0 {
+                        self.turns.push(self.nodes.len());
+                    }
                     if self.follow {
                         self.selected = Some(self.nodes.len())
                     }

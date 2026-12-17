@@ -123,6 +123,16 @@ pub fn stop(paths: &Paths, restart: bool) -> Result<()> {
 }
 
 use crate::agent::{Shared, database};
+fn existing_request(log: &Log, id: &str) -> Result<Option<(i64, i64)>> {
+    Ok(log
+        .0
+        .query_row(
+            "SELECT session_id,turn FROM events WHERE kind='user' AND json_extract(payload,'$.request_id')=?",
+            [id],
+            |r| Ok((r.get::<_,i64>(0)?,r.get(1)?)),
+        )
+        .optional()?)
+}
 fn submit(paths: &Paths, db: &Shared, session: i64, p: &Value) -> Result<i64> {
     let log = database(db)?;
     ensure!(log.live(session)?, "unknown or read-only session");
@@ -130,16 +140,8 @@ fn submit(paths: &Paths, db: &Shared, session: i64, p: &Value) -> Result<i64> {
         .as_str()
         .filter(|s| !s.is_empty() && s.len() <= 128)
         .context("invalid request_id")?;
-    if let Some((owner,existing)) = log
-        .0
-        .query_row(
-            "SELECT session_id,turn FROM events WHERE kind='user' AND json_extract(payload,'$.request_id')=?",
-            [id],
-            |r| Ok((r.get::<_,i64>(0)?,r.get(1)?)),
-        )
-        .optional()?
-    {
-        ensure!(owner==session,"request_id belongs to another session");
+    if let Some((owner, existing)) = existing_request(&log, id)? {
+        ensure!(owner == session, "request_id belongs to another session");
         return Ok(existing);
     }
     let (last, _, kind, _) = log.head(session)?;
@@ -171,6 +173,17 @@ fn submit(paths: &Paths, db: &Shared, session: i64, p: &Value) -> Result<i64> {
         );
     }
     let turn = last + 1;
+    drop(log);
+    let hooks = (config["name"] != "claude-code").then(|| plugins::before(session, turn, 1));
+    let log = database(db)?;
+    if let Some((owner, existing)) = existing_request(&log, id)? {
+        ensure!(owner == session, "request_id belongs to another session");
+        return Ok(existing);
+    }
+    ensure!(
+        log.head(session)?.0 == last,
+        "session changed while preparing request"
+    );
     let tx = log.0.unchecked_transaction()?;
     if p["seen_turn"] == last && !log.uncertain(session)? {
         log.handle(session, last)?;
@@ -182,11 +195,14 @@ fn submit(paths: &Paths, db: &Shared, session: i64, p: &Value) -> Result<i64> {
         "user",
         json!({"request_id":id,"text":text}),
     )?;
-    let intent = if config["name"] == "claude-code" {
+    let mut intent = if config["name"] == "claude-code" {
         agent::claude::intent(&log, session, &config, &cwd, explicit)?
     } else {
         agent::intent(&log, session, paths, &config, &system, &cwd)?
     };
+    if let Some(hooks) = hooks {
+        hooks.apply(&log, &mut intent)?;
+    }
     log.record(
         session,
         (turn, 1, 1),
@@ -207,6 +223,7 @@ fn handle(paths: &Paths, db: &Shared, r: &Value) -> Result<Value> {
     // Lifecycle methods must survive a version change so explicit restart works.
     if r["method"] == "stop" {
         fs::remove_file(paths.socket())?;
+        plugins::stop();
         tools::stop();
         return Ok(json!(true));
     }
@@ -216,6 +233,8 @@ fn handle(paths: &Paths, db: &Shared, r: &Value) -> Result<Value> {
         None => 1,
     };
     Ok(match r["method"].as_str().unwrap_or_default() {
+        "plugins_reload" => plugins::reload(paths, db)?,
+        "plugins_run" => plugins::command(p)?,
         "model" => {
             let (cfg, _) = provider::settings(
                 paths,
@@ -229,6 +248,7 @@ fn handle(paths: &Paths, db: &Shared, r: &Value) -> Result<Value> {
             json!({"name":cfg["name"],"model":cfg["model"]})
         }
         "pending" => database(db)?.pending()?,
+        "plugin_samples" => plugins::samples()?,
         "commit_samples" => bench::workspace::samples()?,
         "create" => json!({"session":database(db)?.create()?}),
         "list" => Value::Array(database(db)?.list(p["after"].as_i64().unwrap_or(0))?),
@@ -344,6 +364,14 @@ pub fn serve(paths: Paths) -> Result<()> {
     let db = Arc::new(std::sync::Mutex::new(Log::open(&paths.data)?));
     if env::var_os("SMIDDY_BENCH_COMMITS").is_some() {
         bench::workspace::instrument();
+    }
+    if plugins::reload(&paths, &db).is_err() {
+        plugins::diagnostic(
+            &db,
+            1,
+            "plugin_disabled",
+            json!({"text":"Invalid plugins.toml; fix and reload"}),
+        )?;
     }
     agent::recover(&db)?;
     let paths = Arc::new(paths);
