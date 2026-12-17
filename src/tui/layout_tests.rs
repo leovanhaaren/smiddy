@@ -102,6 +102,20 @@ fn narrow_notices_and_filters_keep_quit() {
 }
 
 #[test]
+fn oversized_model_yields_to_status_even_on_wide_screens() {
+    let mut c = client();
+    c.view.model = Some("界".repeat(40));
+    snapshot(
+        &mut c,
+        100,
+        30,
+        "Assistant  ·  turn 1   ● Session 1 finished  Esc o",
+        "Enter send  /model  Esc Workspace  Ctrl+O tools  Ctrl+T Inspector  ↑↓ turn  ^C quit",
+        "> ▏",
+    );
+}
+
+#[test]
 fn header_and_footer_snapshots() {
     for (width, height) in [(60, 20), (80, 24), (100, 30), (120, 35)] {
         let mut c = client();
@@ -114,7 +128,7 @@ fn header_and_footer_snapshots() {
         };
         let hints = match width {
             60 => "Enter send  /model  Esc Workspace  ^T Inspector  ^C quit",
-            80 => "Enter send  /model  Esc Workspace  ^O tools  ^T Inspector  ↑↓ turn  ^C quit",
+            80 => "Enter send  /model  Esc Workspace  ^O tools  Ctrl+T Inspector  ↑↓ turn  ^C quit",
             _ => {
                 "Enter send  /model  Esc Workspace  Ctrl+O tools  Ctrl+T Inspector  ↑↓ turn  ^C quit"
             }

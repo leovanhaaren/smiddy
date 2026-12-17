@@ -281,19 +281,21 @@ impl Inspector {
         let mut heading = format!("Inspector  session {session}  {mode}");
         if title.width < 100 {
             heading.push_str(&format!("  ·  {status}"));
-            if ratatui::text::Line::from(heading.as_str()).width() > title.width as usize {
+            if !tui::fits(&heading, title.width) {
                 heading = format!("Inspector  {status}  {mode}");
-                if heading.len() > title.width as usize {
+                if !tui::fits(&heading, title.width) {
                     heading = format!("Inspector  {status}");
                 }
             }
         }
         f.render_widget(Paragraph::new(heading), title);
         // Keep navigation and back; abbreviate open and drop paging.
+        let compact =
+            "↑↓ move  →/Enter open  ← fold  PgUp/PgDn detail  End live  Esc back  ^C quit";
         let help = if hint.width >= 100 {
             "↑↓ move   →/Enter open   ← fold   PgUp/PgDn detail   End live   Esc back"
-        } else if hint.width >= 76 {
-            "↑↓ move  →/Enter open  ← fold  PgUp/PgDn detail  End live  Esc back  ^C quit"
+        } else if tui::fits(compact, hint.width) {
+            compact
         } else {
             "↑↓ move  → open  ← fold  End live  Esc back  ^C quit"
         };

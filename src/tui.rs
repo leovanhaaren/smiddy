@@ -13,6 +13,10 @@ use ratatui::{
 };
 use std::io::{self, IsTerminal};
 
+pub(super) fn fits(line: &str, width: u16) -> bool {
+    !line.contains(['\n', '\r']) && ratatui::text::Line::from(line).width() <= width as usize
+}
+
 #[derive(Default)]
 struct View {
     inspector: inspector::Inspector,

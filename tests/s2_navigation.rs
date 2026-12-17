@@ -5,6 +5,15 @@ use serde_json::json;
 use trace::*;
 
 #[test]
+fn inspector_benchmark_can_find_the_initial_pipe_frame() {
+    let h = common::Home::new();
+    h.prompt("sim");
+    let mut screen = Screen::new(&h);
+    assert!(screen.frame().contains("Ctrl+T Inspector"));
+    assert!(screen.key(OPEN).contains("> + Turn"));
+}
+
+#[test]
 fn same_turn_folding_and_live_anchor() {
     let h = common::Home::new();
     h.prompt("sim");

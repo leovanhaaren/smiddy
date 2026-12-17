@@ -13,10 +13,6 @@ fn field<'a>(row: &'a Value, name: &str) -> &'a str {
     row[name].as_str().unwrap_or_default()
 }
 
-fn fits(line: &str, width: u16) -> bool {
-    !line.contains(['\n', '\r']) && Line::from(line).width() <= width as usize
-}
-
 // Notices share the key bar. Reserve quit first; keep only complete words.
 fn with_quit(hints: &str, width: u16) -> String {
     let available = width.saturating_sub(9);
@@ -359,16 +355,15 @@ impl Client<'_> {
             } else {
                 "j/k ↑↓ move  Enter focus  / filter  o attention  n new  x stop  Ctrl+T inspect"
             };
+            let compact =
+                "j/k move  Enter focus  / filter  o attention  n new  x stop  ^T inspect  ^C quit";
             // Shorten Ctrl and omit the arrow alias, then attention and inspect.
             let help = if bar.width >= 100 {
                 help.into()
             } else if self.filtering {
                 with_quit(help, bar.width)
-            } else if bar.width >= 80 {
-                with_quit(
-                    "j/k move  Enter focus  / filter  o attention  n new  x stop  ^T inspect",
-                    bar.width,
-                )
+            } else if fits(compact, bar.width) {
+                compact.into()
             } else {
                 with_quit("j/k move  Enter focus  / filter  n new  x stop", bar.width)
             };
@@ -469,12 +464,14 @@ impl Client<'_> {
                 let full = format!(
                     "{action}  /model  Esc Workspace  Ctrl+O tools  Ctrl+T Inspector  ↑↓ turn  ^C quit"
                 );
+                // The pipe benchmark waits for the full Inspector shortcut at 80.
+                let compact = format!(
+                    "{action}  /model  Esc Workspace  ^O tools  Ctrl+T Inspector  ↑↓ turn  ^C quit"
+                );
                 if fits(&full, bar.width) {
                     full
-                } else if bar.width >= 75 {
-                    format!(
-                        "{action}  /model  Esc Workspace  ^O tools  ^T Inspector  ↑↓ turn  ^C quit"
-                    )
+                } else if fits(&compact, bar.width) {
+                    compact
                 } else {
                     format!("{action}  /model  Esc Workspace  ^T Inspector  ^C quit")
                 }
