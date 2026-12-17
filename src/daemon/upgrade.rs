@@ -16,9 +16,7 @@ pub fn version() -> String {
     {
         return id;
     }
-    option_env!("SMIDDY_BUILD_ID")
-        .unwrap_or(env!("CARGO_PKG_VERSION"))
-        .to_owned()
+    env!("SMIDDY_BUILD_ID").to_owned()
 }
 
 pub fn self_test(paths: &Paths) -> Result<()> {
@@ -37,7 +35,7 @@ pub fn self_test(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
-fn verify(candidate: &Path, home: &Path) -> Result<()> {
+fn verify(candidate: &Path, home: &Path) -> Result<String> {
     if home.try_exists()? {
         fs::remove_dir_all(home)?;
     }
@@ -46,7 +44,7 @@ fn verify(candidate: &Path, home: &Path) -> Result<()> {
     fs::remove_dir_all(home)?;
     result
 }
-fn probe(candidate: &Path, home: &Path) -> Result<()> {
+fn probe(candidate: &Path, home: &Path) -> Result<String> {
     let output = home.join("result");
     let mut child = Command::new(candidate)
         .arg("--self-test")
@@ -79,12 +77,12 @@ fn probe(candidate: &Path, home: &Path) -> Result<()> {
     ensure!(status.success(), "candidate self-test failed");
     let reply: Value = serde_json::from_reader(File::open(output)?.take(4096))
         .context("invalid self-test response")?;
-    ensure!(
-        reply["v"] == 1 && reply["version"].as_str().is_some_and(|s| !s.is_empty()),
-        "invalid candidate version"
-    );
+    let version = reply["version"]
+        .as_str()
+        .filter(|s| reply["v"] == 1 && !s.is_empty())
+        .context("invalid candidate version")?;
     ensure!(reply["schema"] == SCHEMA, "incompatible schema version");
-    Ok(())
+    Ok(version.to_owned())
 }
 
 // Retain the running inode even if cargo replaces its path before upgrade.
@@ -148,12 +146,12 @@ fn copy(mut source: &File, path: &Path) -> Result<()> {
     out.sync_all()?;
     Ok(())
 }
-fn stage(paths: &Paths, candidate: Option<&Path>) -> Result<Slots> {
+fn stage(paths: &Paths, candidate: Option<&Path>) -> Result<(Slots, Option<String>)> {
     let current = slots(paths)?;
     let Some(candidate) = candidate else {
         let [a, b] = current.context("no previous daemon")?;
         ensure!(image(paths, b).is_file(), "missing previous daemon");
-        return Ok([b, a]);
+        return Ok(([b, a], None));
     };
     let meta = candidate.metadata().context("cannot open candidate")?;
     ensure!(
@@ -165,7 +163,7 @@ fn stage(paths: &Paths, candidate: Option<&Path>) -> Result<Slots> {
     let next = (0..3).find(|n| *n != a && *n != b).unwrap();
     let target = image(paths, next);
     copy(&file, &target)?;
-    verify(
+    let version = verify(
         &target.canonicalize()?,
         &paths
             .data
@@ -175,7 +173,7 @@ fn stage(paths: &Paths, candidate: Option<&Path>) -> Result<Slots> {
     if current.is_none() {
         copy(IMAGE.get().unwrap(), &image(paths, a))?;
     }
-    Ok([next, a])
+    Ok(([next, a], Some(version)))
 }
 
 // Admission covers the submit-to-spawn gap. Each worker then owns a second
@@ -273,14 +271,12 @@ fn reason(error: &anyhow::Error) -> &'static str {
         _ => "candidate verification or staging failed",
     }
 }
-fn journal(db: &Shared, kind: &str, text: &str) -> Result<()> {
-    database(db)?.record(
-        0,
-        (0, 0, 0),
-        None,
-        kind,
-        json!({"pid":std::process::id(),"version":version(),"text":text}),
-    )
+fn journal(db: &Shared, kind: &str, text: &str, next: Option<String>) -> Result<()> {
+    let mut payload = json!({"pid":std::process::id(),"version":version(),"text":text});
+    if let Some(id) = next {
+        payload["next_version"] = json!(id);
+    }
+    database(db)?.record(0, (0, 0, 0), None, kind, payload)
 }
 fn replace(
     paths: &Paths,
@@ -290,11 +286,11 @@ fn replace(
 ) -> Result<()> {
     let guard = lock(paths, "launch.lock")?;
     if guard.try_lock().is_err() {
-        let _ = journal(db, "upgrade_rejected", "daemon busy");
+        let _ = journal(db, "upgrade_rejected", "daemon busy", None);
         bail!("daemon busy")
     }
     let result = (|| -> Result<()> {
-        let next = stage(paths, candidate)?;
+        let (next, target_version) = stage(paths, candidate)?;
         drain(reply.is_none())?;
         let (id, output) = match reply {
             Some((wire, id)) => (
@@ -305,7 +301,7 @@ fn replace(
         };
         let inherited = guard.try_clone()?;
         let previous = slots(paths)?;
-        journal(db, "daemon_restart", "")?;
+        journal(db, "daemon_restart", "", target_version)?;
         publish(paths, next)?;
         // Transfer launch.lock as stdin and the requesting socket as stdout.
         // The helper survives a lost client and starts with the daemon's env.
@@ -333,7 +329,7 @@ fn replace(
     DRAIN.lock().unwrap().closed = false;
     IDLE.notify_all();
     if let Err(error) = &result {
-        let _ = journal(db, "upgrade_rejected", reason(error));
+        let _ = journal(db, "upgrade_rejected", reason(error), None);
     }
     result
 }
@@ -403,7 +399,7 @@ pub fn command(paths: &Paths, candidate: Option<&str>) -> Result<()> {
         let Some(w) = connect(paths)? else {
             let owner = lock(paths, "daemon.lock")?;
             owner.try_lock().context("daemon still starting")?;
-            publish(paths, stage(paths, None)?)?;
+            publish(paths, stage(paths, None)?.0)?;
             drop(owner);
             println!("{}", launch(paths)?);
             return Ok(());
@@ -414,6 +410,11 @@ pub fn command(paths: &Paths, candidate: Option<&str>) -> Result<()> {
     let tool = env::var("SMIDDY_TOOL")
         .ok()
         .and_then(|v| v.parse::<u64>().ok());
+    let previous = if candidate.is_some() && tool.is_none() {
+        Some(wire.call("hello", json!({}))?["version"].take())
+    } else {
+        None
+    };
     let result = wire.call(
         "upgrade",
         json!({"candidate":candidate,"rollback":candidate.is_none(),"tool":tool}),
@@ -421,6 +422,9 @@ pub fn command(paths: &Paths, candidate: Option<&str>) -> Result<()> {
     if result == "scheduled" {
         println!("scheduled");
     } else {
+        if let Some(id) = previous {
+            eprintln!("Daemon upgrade: {id} -> {}", result["version"]);
+        }
         println!("{result}");
     }
     Ok(())

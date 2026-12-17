@@ -23,7 +23,10 @@ The daemon waits up to 10 seconds for a safe boundary, enough for short tool cal
 It resumes between tools or steps on the new build. Claude Code must finish; on timeout the old daemon continues.
 The local reconnect target is 5 seconds after handoff, matching the daemon startup timeout.
 Inside a bash tool, `scheduled` means verification starts after the tool result commits.
-Check `smiddy status` for the running PID and version and `smiddy log --session 0 --json` for restart and rejection events.
+Check `smiddy status` for the running PID and `version`. Release builds include the Git commit (for example `0.1.0+8af2887`), with `.dirty` for tracked changes.
+Debug builds and builds without Git metadata use the package version; set `SMIDDY_BUILD_ID` at build time to override either form.
+Upgrade prints the old and new IDs on stderr and the new status JSON on stdout.
+For a scheduled upgrade, check `smiddy log --session 0 --json` for the restart event's old `version` and candidate `next_version`, or a rejection.
 Automatic starts use the selected copy in the data directory, not a replacement of your installed CLI.
 Use `smiddy daemon rollback` to restore the previous build even if the new one failed to start.
 
