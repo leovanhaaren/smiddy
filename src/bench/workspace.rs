@@ -188,7 +188,7 @@ fn measure(
     // Do not drain even the handshake. A peer close must make a write fail.
     let err = slow
         .context("missing non-reader")?
-        .0
+        .reader
         .get_mut()
         .write_all(b"\n")
         .err()

@@ -93,6 +93,79 @@ fn failed_exec_keeps_the_window_and_allows_retry() {
     fs::rename(&selected, &backup).unwrap();
     assert!(ui.expect(RELOAD, "Reload failed:").contains("> keep▏"));
     ui.expect("!", "> keep!▏");
-    fs::rename(backup, selected).unwrap();
+    fs::rename(backup, &selected).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&selected, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(ui.expect(RELOAD, "is executable").contains("> keep!▏"));
+    fs::set_permissions(&selected, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(!ui.expect(RELOAD, "> keep!▏").contains(NOTICE));
+    let mut stale = Ui::new(&h);
+    stale.expect("r", NOTICE);
+}
+
+#[test]
+fn different_build_restart_without_slots_does_not_offer_reload() {
+    let h = Home::new();
+    let mut daemon = h
+        .cmd()
+        .env("SMIDDY_TEST_BUILD_ID", "old")
+        .arg("daemon")
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !h.socket().exists() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut ui = Ui::new(&h);
+    let before = ui.type_in("draft");
+    assert!(!before.contains("Ctrl+R"));
+    assert_eq!(h.rpc("hello", json!({}))["version"], "old");
+    assert!(
+        h.cmd()
+            .args(["daemon", "restart"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(daemon.wait().unwrap().success());
+    let hello = h.rpc("hello", json!({}));
+    assert_ne!(hello["version"], "old");
+    assert!(hello["reload"].is_null());
+    assert_eq!(ui.frame(false), before);
+    assert_eq!(ui.key(RELOAD), before);
+}
+
+#[test]
+fn incompatible_handoff_preserves_private_draft_and_opens_plain_window() {
+    let h = Home::new();
+    let mut ui = Ui::new(&h);
+    ui.type_in("recover me");
+    let candidate = script_file(
+        &h,
+        &format!(
+            r#"
+if [ "$1" = "--reload" ]; then
+    file="$SMIDDY_HOME/.local/state/reload-$$-$2.json"
+    old=$(/usr/bin/awk '{{sub(/"format":1/, "\"format\":2");print}}' "$file")
+    printf '%s' "$old" > "$file"
+fi
+export SMIDDY_TEST_BUILD_ID=B
+exec '{BIN}' "$@""#
+        ),
+    );
+    success(upgrade(&h, &candidate).output().unwrap());
+    assert!(ui.frame(false).contains(NOTICE));
+    ui.expect(RELOAD, "Reload failed; recover drafts");
+    ui.expect("r", "> r▏");
+    let file = fs::read_dir(h.socket().parent().unwrap())
+        .unwrap()
+        .flatten()
+        .find(|f| f.file_name().to_string_lossy().starts_with("reload-"))
+        .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    let saved: Value = serde_json::from_slice(&fs::read(file.path()).unwrap()).unwrap();
+    assert_eq!(saved["format"], 2);
+    assert_eq!(saved["view"]["input"], "recover me");
 }

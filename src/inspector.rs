@@ -28,7 +28,8 @@ pub struct Inspector {
     scroll: u16,
     live_batch: String,
 }
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Position {
     selected: Option<usize>,
     follow: bool,

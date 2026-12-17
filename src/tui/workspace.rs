@@ -366,19 +366,17 @@ fn upgrade_line_keeps_session_draft_and_quit_visible() {
         config: PathBuf::new(),
         data: PathBuf::new(),
     };
-    let mut client = Client::new(
-        paths,
-        Wire::new(stream).unwrap(),
-        Some("sim"),
-        3,
-        &json!({"version":"A"}),
-        &json!({"live":true}),
-    )
-    .unwrap();
+    let mut wire = Wire::new(stream).unwrap();
+    wire.hello = json!({"version":"A"});
+    let mut client = Client::new(paths, wire, Some("sim"), 3, &json!({"live":true})).unwrap();
+    assert!(
+        client.upgrade.is_none(),
+        "pre-reload daemons cannot accept Ctrl+R"
+    );
     client.view.input = "draft".into();
     client.view.turn = 17;
     client.upgrade = Some("0.1.0+abc1234.dirty".into());
-    for (width, height) in [(80, 24), (100, 30)] {
+    for (width, height) in [(72, 24), (80, 24), (100, 30)] {
         let mut term = ratatui::Terminal::new(TestBackend::new(width, height)).unwrap();
         term.draw(|f| client.draw(f)).unwrap();
         let rows: Vec<String> = term
@@ -389,6 +387,13 @@ fn upgrade_line_keeps_session_draft_and_quit_visible() {
             .map(|r| r.iter().map(|c| c.symbol()).collect())
             .collect();
         assert!(rows[0].contains("Session 3  ·  turn 17  ·  sim"));
+        if width < 80 {
+            assert_eq!(
+                rows.last().unwrap().trim_end(),
+                "smiddy upgraded; Ctrl+R to reload: 0.1.0+abc1234.dirty"
+            );
+            continue;
+        }
         assert!(rows[rows.len() - 3].contains("^C quit"));
         assert!(rows[rows.len() - 2].contains("> draft▏"));
         assert_eq!(

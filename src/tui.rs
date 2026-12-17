@@ -295,7 +295,8 @@ impl View {
     }
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 struct Picker {
     entries: Vec<String>,
     current: Option<usize>,
@@ -313,7 +314,6 @@ struct Client<'a> {
     filtering: bool,
     filter: String,
     notice: String,
-    daemon_version: String,
     upgrade: Option<String>,
     reload_error: Option<String>,
     pending: Value,
@@ -328,9 +328,9 @@ impl<'a> Client<'a> {
         wire: Wire,
         provider: Option<&'a str>,
         session: i64,
-        hello: &Value,
         state: &Value,
     ) -> Result<Self> {
+        let upgrade = reload::available(&wire.hello)?;
         Ok(Client {
             paths,
             wire,
@@ -341,11 +341,7 @@ impl<'a> Client<'a> {
             filtering: false,
             filter: String::new(),
             notice: String::new(),
-            daemon_version: hello["version"]
-                .as_str()
-                .context("missing daemon version")?
-                .to_owned(),
-            upgrade: None,
+            upgrade,
             reload_error: None,
             pending: Value::Null,
             picker: None,
@@ -438,6 +434,7 @@ impl<'a> Client<'a> {
         Ok(())
     }
     fn key(&mut self, k: event::KeyEvent) {
+        self.reload_error = None;
         self.notice.clear();
         if let Err(e) = self.command(k) {
             self.notice = e.to_string();
@@ -560,6 +557,7 @@ impl<'a> Client<'a> {
                         ratatui::restore();
                         self.exec_reload();
                         terminal = ratatui::init();
+                        terminal.clear()?;
                     } else {
                         self.key(k);
                     }
@@ -698,31 +696,36 @@ fn print_frame(text: &str) -> Result<bool> {
     }
 }
 pub fn run(paths: Paths, provider: Option<&str>, session: i64) -> Result<()> {
-    start(paths, provider, session, None)
-}
-fn start(
-    paths: Paths,
-    provider: Option<&str>,
-    session: i64,
-    saved: Option<reload::Window>,
-) -> Result<()> {
-    let mut wire = daemon::attach(&paths)?;
-    let hello = wire.call("hello", json!({}))?;
-    let reloaded = saved.is_some();
+    let wire = daemon::attach(&paths)?;
     if env::var_os("SMIDDY_BENCH_READY").is_some()
-        && !print_frame(&format!("ready {}\n", hello["pid"]))?
+        && !print_frame(&format!("ready {}\n", wire.hello["pid"]))?
     {
         return Ok(());
     }
-    let state = wire.call("attach", json!({"session":session}))?;
-    let mut client = Client::new(paths, wire, provider, session, &hello, &state)?;
-    if let Some(window) = saved {
-        window.restore(&mut client)?;
+    Client::attach(paths, wire, provider, session, None)?.run(false)
+}
+
+impl<'a> Client<'a> {
+    fn attach(
+        paths: Paths,
+        mut wire: Wire,
+        provider: Option<&'a str>,
+        session: i64,
+        saved: Option<reload::Window>,
+    ) -> Result<Self> {
+        let state = wire.call("attach", json!({"session":session}))?;
+        let mut client = Self::new(paths, wire, provider, session, &state)?;
+        if let Some(window) = saved {
+            window.restore(&mut client)?;
+        }
+        client.refresh()?;
+        Ok(client)
     }
-    client.refresh()?;
-    if io::stdin().is_terminal() && io::stdout().is_terminal() {
-        client.interactive()
-    } else {
-        client.pipe(reloaded)
+    fn run(&mut self, reloaded: bool) -> Result<()> {
+        if io::stdin().is_terminal() && io::stdout().is_terminal() {
+            self.interactive()
+        } else {
+            self.pipe(reloaded)
+        }
     }
 }
