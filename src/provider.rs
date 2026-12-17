@@ -31,7 +31,7 @@ pub fn defaults(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
-pub fn settings(paths: &Paths, override_name: Option<&str>) -> Result<(Value, String)> {
+fn configuration(paths: &Paths) -> Result<(toml::Table, toml::Table)> {
     let read = |name: &str| fs::read_to_string(paths.config.join(name));
     let cfg: toml::Table = toml::from_str(&read("config.toml")?)
         .map_err(|_| anyhow::anyhow!("invalid config.toml"))?;
@@ -42,6 +42,11 @@ pub fn settings(paths: &Paths, override_name: Option<&str>) -> Result<(Value, St
             agent::protect(auth);
         }
     }
+    Ok((cfg, providers))
+}
+
+pub fn settings(paths: &Paths, override_name: Option<&str>) -> Result<(Value, String)> {
+    let (cfg, providers) = configuration(paths)?;
     let name = override_name
         .or_else(|| cfg.get("provider")?.as_str())
         .context("missing provider")?;
@@ -138,7 +143,70 @@ pub fn settings(paths: &Paths, override_name: Option<&str>) -> Result<(Value, St
     } else {
         ensure!(selection.is_none(), "sim takes no model");
     }
-    Ok((config, read("prompts/system.md")?))
+    Ok((
+        config,
+        fs::read_to_string(paths.config.join("prompts/system.md"))?,
+    ))
+}
+
+pub fn catalog(paths: &Paths, selected: Option<&str>) -> Result<Value> {
+    let (cfg, providers) = configuration(paths)?;
+    let selected = selected.or_else(|| cfg.get("provider")?.as_str());
+    let mut entries = Vec::new();
+    let mut current = None;
+    for (name, p) in &providers {
+        ensure!(
+            !matches!(name.as_str(), "sim" | "claude-code")
+                && !name.contains(':')
+                && !name.is_empty()
+                && name.trim() == name
+                && !name.chars().any(char::is_control),
+            "providers.toml: invalid provider name"
+        );
+        let default = p
+            .get("model")
+            .and_then(toml::Value::as_str)
+            .context("providers.toml: missing or invalid model")?;
+        let mut add = |model: &str| -> Result<()> {
+            ensure!(
+                !model.trim().is_empty()
+                    && model.trim_end() == model
+                    && !model.chars().any(char::is_control),
+                "providers.toml: invalid model name"
+            );
+            let entry = format!("{name}:{model}");
+            if selected == Some(&entry) || (selected == Some(name) && model == default) {
+                current = Some(entries.len());
+            }
+            entries.push(entry);
+            Ok(())
+        };
+        if let Some(models) = p.get("models") {
+            let models = models
+                .as_table()
+                .context("providers.toml: expected models table")?;
+            ensure!(
+                models.contains_key(default),
+                "providers.toml: missing default model"
+            );
+            for model in models.keys() {
+                add(model)?;
+            }
+        } else {
+            add(default)?;
+        }
+    }
+    if selected == Some("claude-code") {
+        current = Some(entries.len());
+        entries.push("claude-code".into());
+    }
+    if selected == Some("sim") {
+        current = Some(entries.len());
+    }
+    entries.push("sim".into());
+    let result = json!({"entries":entries, "current":current});
+    agent::check_secret(&result)?;
+    Ok(result)
 }
 
 #[cfg(test)]

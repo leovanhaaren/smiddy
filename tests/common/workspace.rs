@@ -12,10 +12,13 @@ pub const ENTER: &str = "";
 pub struct Ui(Child, BufReader<ChildStdout>);
 impl Ui {
     pub fn new(h: &Home) -> Self {
+        Self::with_args(h, &["--provider", "sim"])
+    }
+    pub fn with_args(h: &Home, args: &[&str]) -> Self {
         let mut child = h
             .cmd()
             .current_dir(&h.0)
-            .args(["--provider", "sim"])
+            .args(args)
             .env("SMIDDY_KEYS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

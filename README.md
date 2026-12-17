@@ -32,6 +32,7 @@ Bash tools do not inherit variables ending in `_API_KEY`; this is not a sandbox.
 
 Start with `smiddy --provider openrouter` or type `/model opencode-go:claude-haiku-5-5` and press Enter in Assistant.
 Use `/model explabs` to return to its default model.
+Type `/model` alone and press Enter to pick from the `providers.toml` catalog (plus the free `sim` model): ↑↓ or j/k move, Enter switches, Esc returns to the `/model` draft.
 The choice lasts for that session in this client until exit.
 **The next HTTP provider receives the conversation, including native tool calls and results and settled Claude text.**
 

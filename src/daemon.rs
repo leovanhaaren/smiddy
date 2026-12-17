@@ -260,6 +260,7 @@ fn handle(paths: &Paths, db: &Shared, r: &Value) -> Result<Value> {
             agent::check_secret(&cfg)?;
             json!({"name":cfg["name"],"model":cfg["model"]})
         }
+        "models" => provider::catalog(paths, p["provider"].as_str())?,
         "pending" => database(db)?.pending()?,
         "plugin_samples" => plugins::samples()?,
         "commit_samples" => bench::workspace::samples()?,
