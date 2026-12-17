@@ -26,6 +26,7 @@ struct View {
     step_failed: bool,
     partial: String,
     claude: bool,
+    claude_message: String,
     input: String,
     model: Option<String>,
     error: String,
@@ -114,11 +115,24 @@ impl View {
                     }
                     "attempt_started" => {
                         self.claude = p["claude"].is_string();
+                        self.claude_message.clear();
                         self.running = false;
                         self.busy = true;
                         self.partial.clear()
                     }
                     "chunk_batch" => {
+                        if self.claude
+                            && let Some(id) = p["message"].as_str()
+                            && id != self.claude_message
+                        {
+                            if !self.claude_message.is_empty()
+                                && !self.partial.is_empty()
+                                && !self.partial.ends_with('\n')
+                            {
+                                self.partial.push('\n');
+                            }
+                            id.clone_into(&mut self.claude_message);
+                        }
                         for d in p["deltas"].as_array().context("missing deltas")? {
                             if self.claude && d["kind"] == "correction" {
                                 let bytes =

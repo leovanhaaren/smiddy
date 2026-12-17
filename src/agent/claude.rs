@@ -142,7 +142,11 @@ pub fn worker() -> Result<()> {
     unsafe {
         libc::kill(-(child.id() as i32), libc::SIGKILL);
     }
-    ensure!(child.wait()?.success(), "Claude exited");
+    let status = child.wait()?;
+    if status.code() == Some(127) {
+        std::process::exit(127);
+    }
+    ensure!(status.success(), "Claude exited");
     Ok(())
 }
 

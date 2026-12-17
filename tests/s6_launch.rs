@@ -37,6 +37,16 @@ fn unsafe_auth_override_cannot_launch() {
     assert!(!h.0.join("calls").exists());
 }
 #[test]
+fn broken_launcher_is_not_a_login_failure() {
+    let h = home();
+    h.marker("broken-launcher");
+    assert!(
+        h.ui("/model claude-code\nhello\n", false, false)
+            .contains("Cannot start claude")
+    );
+    assert_eq!(h.file("calls"), "auth status\n");
+}
+#[test]
 fn missing_cli_is_not_a_login_failure() {
     let h = home();
     std::fs::remove_file(h.0.join("claude")).unwrap();

@@ -4,6 +4,7 @@ set -eu
 [ -z "${ANTHROPIC_API_KEY+x}${EXPLABS_API_KEY+x}${OPENROUTER_API_KEY+x}${OPENCODE_API_KEY+x}${OTHER_API_KEY+x}" ] || exit 92
 printf '%s\n' "$*" >> calls
 if [ "$*" = 'auth status' ]; then
+  if [ -f broken-launcher ]; then exit 127; fi
   [ ! -f logged-out ]
   exit
 fi
@@ -24,6 +25,13 @@ if [ -f reject ]; then
 fi
 if [ -f overage ]; then
   printf '%s\n' '{"type":"rate_limit_event","rate_limit_info":{"isUsingOverage":true}}'
+fi
+if [ -f adjacent ]; then
+  printf '%s\n' '{"type":"assistant","message":{"id":"a","content":[{"type":"text","text":"First message."}]}}' \
+    '{"type":"assistant","message":{"id":"b","content":[{"type":"text","text":"Second message."}]}}'
+  if [ -f hang ]; then exec /bin/sleep 90; fi
+  printf '%s\n' '{"type":"result","subtype":"success","result":"Second message.","usage":{"input_tokens":31,"output_tokens":17}}'
+  exit
 fi
 printf '%s\n' '{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg1"}}}'
 if [ -f correction ]; then

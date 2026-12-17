@@ -20,7 +20,43 @@ fn complete_text_can_correct_a_partial() {
         .find(|f| f.contains("Claude usage:"))
         .unwrap();
     assert!(frame.contains("Checking now") && !frame.contains("obsolete"));
+    assert_eq!(
+        h.events().last().unwrap()["payload"]["text"],
+        "Checking now\nFinished."
+    );
     assert_eq!(h.file("calls").lines().count(), 2);
+}
+#[test]
+fn adjacent_messages_stay_separate() {
+    let h = home();
+    h.marker("adjacent");
+    let out = h.ui("/model claude-code\ncheck\n", false, true);
+    let frame = out
+        .split_inclusive("-- frame ")
+        .find(|f| f.contains("Claude usage:"))
+        .unwrap();
+    let expected = "First message.\nSecond message.";
+    assert!(frame.contains(expected), "{frame}");
+    assert!(h.ui("", false, true).contains(expected));
+    assert_eq!(h.events().last().unwrap()["payload"]["text"], expected);
+
+    h.marker("hang");
+    h.rpc("submit",serde_json::json!({"provider":"claude-code","text":"again","request_id":"next","cwd":h.0.canonicalize().unwrap()}));
+    let start = std::time::Instant::now();
+    loop {
+        let events = h.events();
+        if events.last().unwrap()["payload"]["deltas"][0]["text"] == "Second message." {
+            break;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        h.ui("", false, true)
+            .contains("First message.\nSecond message.…")
+    );
+    h.rpc("cancel", serde_json::json!({"turn":2}));
+    assert_eq!(h.file("calls").lines().count(), 4);
 }
 #[test]
 fn one_observation_per_block_and_no_native_dispatch() {
@@ -67,6 +103,14 @@ fn one_observation_per_block_and_no_native_dispatch() {
     }
     assert!(!h.0.join("forbidden").exists());
     let events = h.events();
+    // A correction could hide duplicate chunks in both views and settlement.
+    let deltas: Vec<_> = events
+        .iter()
+        .filter_map(|e| e["payload"]["deltas"].as_array())
+        .flatten()
+        .collect();
+    assert_eq!(deltas.iter().filter(|d| d["text"] == "Checking").count(), 1);
+    assert!(!deltas.iter().any(|d| d["kind"] == "correction"));
     assert_eq!(
         events.last().unwrap()["payload"]["text"],
         "Checking now\nFinished."

@@ -119,6 +119,7 @@ impl<'a> Stream<'a> {
                             self.delta("text", suffix)?;
                         } else {
                             // Preserve streamed evidence; replace only this unconfirmed suffix.
+                            self.after_result = false;
                             let bytes = self.partial.len();
                             self.text.truncate(self.text.len() - bytes);
                             self.text.push_str(text);
