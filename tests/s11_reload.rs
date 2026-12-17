@@ -156,13 +156,15 @@ exec '{BIN}' "$@""#
     );
     success(upgrade(&h, &candidate).output().unwrap());
     assert!(ui.frame(false).contains(NOTICE));
-    ui.expect(RELOAD, "Reload failed; recover drafts");
+    let frame = ui.expect(RELOAD, "Reload failed; drafts: runtime/");
     ui.expect("r", "> r▏");
     let file = fs::read_dir(h.socket().parent().unwrap())
         .unwrap()
         .flatten()
         .find(|f| f.file_name().to_string_lossy().starts_with("reload-"))
         .unwrap();
+    assert!(frame.contains(&format!("runtime/{}", file.file_name().to_string_lossy())));
+    assert!(frame.contains("^C quit"));
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
     let saved: Value = serde_json::from_slice(&fs::read(file.path()).unwrap()).unwrap();

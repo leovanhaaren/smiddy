@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(test)]
+mod layout_tests;
 mod reload;
 pub use reload::reload;
 mod workspace;
@@ -10,6 +12,10 @@ use ratatui::{
     widgets::{Paragraph, Wrap},
 };
 use std::io::{self, IsTerminal};
+
+pub(super) fn fits(line: &str, width: u16) -> bool {
+    !line.contains(['\n', '\r']) && ratatui::text::Line::from(line).width() <= width as usize
+}
 
 #[derive(Default)]
 struct View {
@@ -34,6 +40,7 @@ struct View {
     error: String,
     cursor: i64,
     busy: bool,
+    status: &'static str,
     turn: i64,
 }
 impl View {
@@ -110,7 +117,8 @@ impl View {
                 self.inspector.append(&e)?;
                 let p = &e["payload"];
                 let text = p["text"].as_str().unwrap_or_default();
-                match e["event"].as_str().unwrap_or_default() {
+                let kind = e["event"].as_str().unwrap_or_default();
+                match kind {
                     "upgrade_rejected" => self
                         .history
                         .push_str(&format!("Upgrade rejected: {text}\n")),
@@ -118,6 +126,7 @@ impl View {
                         self.history.push_str(&format!("plugin_disabled: {text}\n"))
                     }
                     "user" => {
+                        self.status = "running";
                         self.turn_starts.push(self.history.len());
                         self.history.push_str(&format!("you: {text}\n"));
                     }
@@ -205,6 +214,7 @@ impl View {
                             let suffix = if args.len() > short.len() { "…" } else { "" };
                             format!("  {} {short}{suffix}\n", p["name"].as_str().unwrap_or("?"))
                         } else if p["attention"] == true {
+                            self.status = "uncertain";
                             self.step_failed = true;
                             self.history
                                 .push_str("attention: interrupted: outcome unknown\n");
@@ -243,6 +253,15 @@ impl View {
                     }
                     "attempt_settled" | "attempt_failed" | "turn_failed" | "agent_paused"
                     | "claude_uncertain" | "turn_cancelled" => {
+                        // Track display status while Inspector is open without polling
+                        // attention or reclassifying every streamed chunk.
+                        if kind == "agent_paused" {
+                            self.status = "paused";
+                        } else if self.status != "uncertain"
+                            && let Some((status, _)) = log::Log::outcome(kind, p)
+                        {
+                            self.status = status;
+                        }
                         self.flush_claude();
                         self.error.clear();
                         self.running = p["calls"].is_array();

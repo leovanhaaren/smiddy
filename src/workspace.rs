@@ -37,19 +37,8 @@ impl Log {
         kind: &str,
         p: &Value,
     ) -> Result<()> {
-        let text = p["text"].as_str().unwrap_or_default().trim();
-        let (status, summary) = match kind {
-            "claude_uncertain" => ("uncertain", text),
-            "tool_finished" if p["attention"] == true => {
-                ("uncertain", "interrupted: outcome unknown")
-            }
-            "attempt_failed" | "turn_failed" => ("failed", text),
-            "attempt_settled" if !p["calls"].is_array() => {
-                let asks = p["truncated"] == true || text.ends_with(['?', '？']);
-                (if asks { "needs input" } else { "finished" }, text)
-            }
-            "turn_cancelled" => ("stopped", text),
-            _ => return Ok(()),
+        let Some((status, summary)) = Self::outcome(kind, p) else {
+            return Ok(());
         };
         let summary: String = summary
             .chars()
@@ -61,6 +50,22 @@ impl Log {
             params![session, turn, ts, status, summary],
         )?;
         Ok(())
+    }
+    pub(crate) fn outcome<'a>(kind: &str, p: &'a Value) -> Option<(&'static str, &'a str)> {
+        let text = p["text"].as_str().unwrap_or_default().trim();
+        Some(match kind {
+            "claude_uncertain" => ("uncertain", text),
+            "tool_finished" if p["attention"] == true => {
+                ("uncertain", "interrupted: outcome unknown")
+            }
+            "attempt_failed" | "turn_failed" => ("failed", text),
+            "attempt_settled" if !p["calls"].is_array() => {
+                let asks = p["truncated"] == true || text.ends_with(['?', '？']);
+                (if asks { "needs input" } else { "finished" }, text)
+            }
+            "turn_cancelled" => ("stopped", text),
+            _ => return None,
+        })
     }
     pub fn live(&self, id: i64) -> Result<bool> {
         Ok(self.0.query_row(

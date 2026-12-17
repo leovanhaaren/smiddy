@@ -76,6 +76,7 @@ Scripted calls execute real tools. In contrast, `smiddy replay --session 1 --pro
   A reply ending in a question mark or cut off at the length limit is labeled "needs input".
   A stopped turn has no notification unless an effect is uncertain.
   Stopping cannot undo tools already started; inspect changes before resuming.
+- In narrow windows (60-99 columns), hints shorten or drop before quit; the Assistant drops the repeated session number, model, then turn to keep status visible.
 - Ctrl+O toggles tool details. Ctrl+T opens Inspector; right opens a node and Esc returns.
 - Read and edit expect UTF-8 files up to 1 MiB. Edit needs one exact match.
   Bash returns up to 1 MiB of combined output. Background jobs in its process group end with the call.
