@@ -109,6 +109,22 @@ fn slots(paths: &Paths) -> Result<Option<Slots>> {
 fn image(paths: &Paths, n: u8) -> PathBuf {
     paths.data.join(format!("smiddy-{n}"))
 }
+// Bump for incompatible changes to the private window handoff or --reload.
+pub const RELOAD_FORMAT: u32 = 1;
+
+pub(super) fn reload_format(paths: &Paths) -> Option<u32> {
+    slots(paths).ok().flatten().map(|_| RELOAD_FORMAT)
+}
+
+pub(crate) fn selected_slot(paths: &Paths) -> Result<(File, PathBuf)> {
+    // A competing upgrade may report "daemon busy" until exec releases this
+    // lock. Otherwise it could switch to an incompatible build mid-reload.
+    let guard = lock(paths, "launch.lock")?;
+    guard.try_lock().context("daemon is restarting")?;
+    let [current, _] = slots(paths)?.context("no selected daemon build")?;
+    Ok((guard, image(paths, current)))
+}
+
 pub(super) fn selected(paths: &Paths) -> Result<PathBuf> {
     match slots(paths) {
         Ok(Some([current, _])) => Ok(image(paths, current)),
@@ -295,7 +311,7 @@ fn replace(
         let (id, output) = match reply {
             Some((wire, id)) => (
                 id.to_string(),
-                Stdio::from(OwnedFd::from(wire.0.get_ref().try_clone()?)),
+                Stdio::from(OwnedFd::from(wire.reader.get_ref().try_clone()?)),
             ),
             None => ("null".into(), Stdio::null()),
         };
@@ -406,7 +422,7 @@ pub fn command(paths: &Paths, candidate: Option<&str>) -> Result<()> {
         };
         w
     };
-    wire.0.get_mut().set_read_timeout(None)?;
+    wire.reader.get_mut().set_read_timeout(None)?;
     let tool = env::var("SMIDDY_TOOL")
         .ok()
         .and_then(|v| v.parse::<u64>().ok());

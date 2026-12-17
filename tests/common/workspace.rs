@@ -29,7 +29,10 @@ impl Ui {
         assert!(ui.frame(false).contains("Assistant"));
         ui
     }
-    fn frame(&mut self, mut key: bool) -> String {
+    pub fn pid(&self) -> u32 {
+        self.0.id()
+    }
+    pub fn frame(&mut self, mut key: bool) -> String {
         let mut f = String::new();
         loop {
             let mut l = String::new();

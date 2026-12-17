@@ -21,6 +21,7 @@ use std::{
     time::Duration,
 };
 
+#[derive(Clone)]
 struct Paths {
     runtime: PathBuf,
     data: PathBuf,
@@ -66,23 +67,29 @@ impl Paths {
 }
 
 const MAX: u64 = 1 << 20;
-struct Wire(BufReader<UnixStream>);
+struct Wire {
+    reader: BufReader<UnixStream>,
+    hello: Value,
+}
 impl Wire {
     fn new(stream: UnixStream) -> Result<Self> {
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-        Ok(Self(BufReader::new(stream)))
+        Ok(Self {
+            reader: BufReader::new(stream),
+            hello: Value::Null,
+        })
     }
     fn read(&mut self) -> Result<Value> {
         let mut line = String::new();
-        (&mut self.0).take(MAX).read_line(&mut line)?;
+        (&mut self.reader).take(MAX).read_line(&mut line)?;
         ensure!(line.ends_with('\n'), "socket closed or frame too large");
         Ok(serde_json::from_str(&line)?)
     }
     fn send(&mut self, value: Value) -> Result<()> {
         let frame = format!("{value}\n");
         ensure!(frame.len() as u64 <= MAX, "frame too large");
-        self.0.get_mut().write_all(frame.as_bytes())?;
+        self.reader.get_mut().write_all(frame.as_bytes())?;
         Ok(())
     }
     fn expand(&mut self, e: &mut Value) -> Result<()> {
@@ -199,10 +206,11 @@ fn main() -> Result<()> {
             let mut wire = daemon::attach(&paths)?;
             // A replay commits atomically and can take longer than an idle RPC.
             // Wait for its actual outcome rather than encouraging duplicate retries.
-            wire.0.get_mut().set_read_timeout(None)?;
+            wire.reader.get_mut().set_read_timeout(None)?;
             println!("{}", wire.call("replay", json!({"session":id}))?);
             Ok(())
         }
+        ["--reload", nonce] => tui::reload(paths, nonce.parse()?),
         ["--session", id] => tui::run(paths, None, id.parse()?),
         [] => tui::run(paths, None, 1),
         ["--provider", name] => tui::run(paths, Some(name), 1),

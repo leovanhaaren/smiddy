@@ -34,8 +34,9 @@ fn connect(paths: &Paths) -> Result<Option<Wire>> {
     match UnixStream::connect(paths.socket()) {
         Ok(socket) => {
             let mut wire = Wire::new(socket)?;
+            wire.hello = wire.call("hello", json!({}))?;
             ensure!(
-                wire.call("hello", json!({}))?["workspace"] == true,
+                wire.hello["workspace"] == true,
                 "daemon lacks workspace support; run smiddy daemon restart"
             );
             Ok(Some(wire))
@@ -225,7 +226,7 @@ fn handle(paths: &Paths, db: &Shared, r: &Value) -> Result<Value> {
     let p = &r["params"];
     if r["method"] == "hello" {
         return Ok(
-            json!({"v":1,"pid":std::process::id(),"workspace":true,"version":upgrade::version(),"schema":upgrade::SCHEMA}),
+            json!({"v":1,"pid":std::process::id(),"workspace":true,"version":upgrade::version(),"schema":upgrade::SCHEMA,"reload":upgrade::reload_format(paths)}),
         );
     }
     // Lifecycle methods must survive a version change so explicit restart works.
@@ -345,7 +346,7 @@ fn subscribe(db: &Shared, mut wire: Wire, r: &Value) -> Result<()> {
         .context("missing cursor")?;
     let end = database(db)?.cursor(session)?;
     ensure!((0..=end).contains(&after), "invalid cursor");
-    wire.0
+    wire.reader
         .get_mut()
         .set_write_timeout(Some(Duration::from_secs(1)))?;
     wire.send(json!({"id":r["id"],"result":{"cursor":end}}))?;
