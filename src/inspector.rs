@@ -76,6 +76,7 @@ impl Inspector {
                 .unwrap_or_default();
         }
         let outcome = match kind {
+            "claude_uncertain" => Some("uncertain"),
             "attempt_settled" => Some("settled"),
             "attempt_failed" => Some("failed"),
             "turn_cancelled" => Some("cancelled"),

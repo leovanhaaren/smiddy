@@ -11,7 +11,7 @@ impl Log {
             CREATE INDEX oldest ON outcomes(ts,session,turn);",
         )?;
         let mut stmt=self.0.prepare("SELECT session_id,turn,ts,kind,payload FROM events
-            WHERE kind IN ('attempt_settled','attempt_failed','turn_failed','tool_finished','turn_cancelled')
+            WHERE kind IN ('claude_uncertain','attempt_settled','attempt_failed','turn_failed','tool_finished','turn_cancelled')
             ORDER BY session_id,seq")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -39,6 +39,7 @@ impl Log {
     ) -> Result<()> {
         let text = p["text"].as_str().unwrap_or_default().trim();
         let (status, summary) = match kind {
+            "claude_uncertain" => ("uncertain", text),
             "tool_finished" if p["attention"] == true => {
                 ("uncertain", "interrupted: outcome unknown")
             }

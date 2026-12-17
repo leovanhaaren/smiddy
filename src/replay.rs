@@ -35,6 +35,9 @@ impl Log {
                             payload["source_request_id"] = id;
                         }
                     }
+                    "attempt_started" if payload["claude"].is_string() => {
+                        response = Response::default();
+                    }
                     "attempt_started" => {
                         let system = payload["system"].as_str().context("missing system")?;
                         let context = &payload["context"];
@@ -46,9 +49,12 @@ impl Log {
                         payload["config"] = json!(config);
                         response = Response::default();
                     }
+                    "chunk_batch" if payload["claude"].is_string() => {}
                     "chunk_batch" => {
                         response.consume(payload["deltas"].as_array().context("missing deltas")?)?
                     }
+                    "claude_started" | "claude_tool" | "claude_result" | "claude_uncertain" => {}
+                    "attempt_settled" if payload["claude"].is_string() => {}
                     "attempt_settled" => {
                         let message = std::mem::take(&mut response).finish()?;
                         ensure!(
