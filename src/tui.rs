@@ -26,6 +26,7 @@ struct View {
     step_failed: bool,
     partial: String,
     input: String,
+    model: Option<String>,
     error: String,
     cursor: i64,
     busy: bool,
@@ -231,13 +232,34 @@ impl Client<'_> {
     }
     fn send(&mut self) -> Result<i64> {
         ensure!(!self.view.read_only, "replay sessions are read only");
+        if self.view.input.split_whitespace().next() == Some("/model") {
+            let selection = self.view.input.trim_start()["/model".len()..].trim();
+            ensure!(!selection.is_empty(), "Use /model provider[:model]");
+            let picked = self.wire.call("model", json!({"provider":selection}))?;
+            self.view.model = Some(match picked["model"].as_str() {
+                Some(model) => format!(
+                    "{}:{model}",
+                    picked["name"].as_str().context("missing provider")?
+                ),
+                None => selection.into(),
+            });
+            self.view.input.clear();
+            self.view.error.clear();
+            self.notice = format!(
+                "Next reply: {} {}",
+                picked["name"].as_str().unwrap_or(""),
+                picked["model"].as_str().unwrap_or("")
+            );
+            return Ok(0);
+        }
+        self.notice.clear();
         use std::time::{SystemTime, UNIX_EPOCH};
         let id = format!(
             "{}-{}",
             std::process::id(),
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
         );
-        let p = json!({"session":self.view.session,"seen_turn":self.view.anchor.map_or(self.view.turn,|i|i as i64+1),"text":self.view.input,"provider":self.provider,"request_id":id,"cwd":env::current_dir()?});
+        let p = json!({"session":self.view.session,"seen_turn":self.view.anchor.map_or(self.view.turn,|i|i as i64+1),"text":self.view.input,"provider":self.view.model.as_deref().or(self.provider),"request_id":id,"cwd":env::current_dir()?});
         let r = self.wire.call("submit", p.clone()).or_else(|e| {
             if !disconnected(&e) {
                 return Err(e);
@@ -446,6 +468,12 @@ impl Client<'_> {
             );
             self.view.input = line;
             let turn = self.send()?;
+            if turn == 0 {
+                if !draw(self, true)? {
+                    return Ok(());
+                }
+                continue;
+            }
             loop {
                 if self.refresh()? {
                     ensure!(self.view.error.is_empty(), "{}", self.view.error);

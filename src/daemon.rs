@@ -158,11 +158,10 @@ fn submit(paths: &Paths, db: &Shared, session: i64, p: &Value) -> Result<i64> {
     };
     ensure!(cwd.is_absolute() && cwd.is_dir(), "invalid project path");
     agent::check_secret(&json!([text, id, system, config, cwd]))?;
-    if config["name"] == "explabs" {
+    if let Some(auth) = config["auth_env"].as_str() {
         ensure!(
-            env::var("EXPLABS_API_KEY")
-                .is_ok_and(|key| !key.is_empty() && !key.starts_with("op://")),
-            "set EXPLABS_API_KEY and run smiddy daemon restart"
+            env::var(auth).is_ok_and(|key| !key.is_empty() && !key.starts_with("op://")),
+            "set {auth} and run smiddy daemon restart"
         );
     }
     let turn = last + 1;
@@ -207,6 +206,18 @@ fn handle(paths: &Paths, db: &Shared, r: &Value) -> Result<Value> {
         None => 1,
     };
     Ok(match r["method"].as_str().unwrap_or_default() {
+        "model" => {
+            let (cfg, _) = provider::settings(
+                paths,
+                Some(
+                    p["provider"]
+                        .as_str()
+                        .context("expected provider[:model]")?,
+                ),
+            )?;
+            agent::check_secret(&cfg)?;
+            json!({"name":cfg["name"],"model":cfg["model"]})
+        }
         "pending" => database(db)?.pending()?,
         "commit_samples" => bench::workspace::samples()?,
         "create" => json!({"session":database(db)?.create()?}),

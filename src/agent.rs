@@ -14,10 +14,33 @@ pub fn database(db: &Shared) -> Result<std::sync::MutexGuard<'_, Log>> {
         .map_err(|_| anyhow::anyhow!("event writer unavailable; run smiddy daemon restart"))
 }
 
+// Keep names, not values. A catalog edit must not unprotect a still-running request.
+static AUTH_NAMES: std::sync::LazyLock<Mutex<std::collections::BTreeSet<String>>> =
+    std::sync::LazyLock::new(|| {
+        Mutex::new(
+            ["EXPLABS_API_KEY", "OPENROUTER_API_KEY", "OPENCODE_API_KEY"]
+                .map(str::to_owned)
+                .into(),
+        )
+    });
+
+pub fn protect(name: &str) {
+    if name.ends_with("_API_KEY") {
+        AUTH_NAMES.lock().unwrap().insert(name.to_string());
+    }
+}
+pub fn secrets() -> Vec<String> {
+    AUTH_NAMES
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|name| env::var(name).ok())
+        .filter(|v| !v.is_empty())
+        .collect()
+}
+
 pub fn check_secret(value: &Value) -> Result<()> {
-    if let Ok(key) = env::var("EXPLABS_API_KEY")
-        && !key.is_empty()
-    {
+    for key in secrets() {
         fn contains(v: &Value, key: &str) -> bool {
             match v {
                 Value::String(s) => s.contains(key),
@@ -389,8 +412,17 @@ fn consume(job: &Job, pos: Position, intent: &Value) -> Result<Value> {
                 )?);
             }
         }
+        let config = load(&log, &intent["config"])?;
+        if let Some(name) = config["auth_env"].as_str() {
+            protect(name);
+        }
         Request {
-            config: load(&log, &intent["config"])?,
+            session: if config["name"] == "opencode-go" {
+                log.provider_session(job.session)?
+            } else {
+                String::new()
+            },
+            config,
             messages: log.messages(
                 job.session,
                 &intent["context"],
@@ -409,8 +441,8 @@ fn consume(job: &Job, pos: Position, intent: &Value) -> Result<Value> {
     };
     let start = Instant::now();
     let (tx, rx) = mpsc::sync_channel(64);
+    let mut reply = provider::Response::for_request(&request);
     let worker = thread::spawn(move || request.stream(start, tx));
-    let mut reply = provider::Response::default();
     crate::batch::drain(
         || start.elapsed(),
         |timeout| match rx.recv_timeout(timeout) {

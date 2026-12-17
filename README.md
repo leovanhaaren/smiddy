@@ -12,8 +12,23 @@ Use a fresh `SMIDDY_HOME` to isolate a session.
 On startup the daemon creates missing files in `$SMIDDY_HOME/.config` (otherwise `$XDG_CONFIG_HOME/smiddy` or `~/.config/smiddy`).
 Edit `config.toml`, `providers.toml`, `prompts/system.md` and `tools/{read,write,edit,bash}.md` there.
 **Reload:** submit a new turn. Steps and retries within a turn keep its original settings.
-After changing the environment (including `EXPLABS_API_KEY`), run `smiddy daemon restart`.
 The default provider is explabs; `smiddy --provider sim` works offline.
+For HTTP providers set the corresponding daemon environment variable (`EXPLABS_API_KEY`, `OPENROUTER_API_KEY` or `OPENCODE_API_KEY`).
+Restart with `smiddy daemon restart` after environment changes.
+Bash tools do not inherit variables ending in `_API_KEY`; this is not a sandbox.
+
+Start with `smiddy --provider openrouter` or type `/model opencode-go:claude-haiku-5-5` and press Enter in Assistant.
+Use `/model explabs` to return to its default model.
+The choice lasts for that session in this client until exit.
+**The next provider receives the conversation, including previous tool calls and results.**
+
+See [providers.toml](providers.toml) for the shipped catalog. Existing files are never overwritten; copy missing tables into older configurations.
+Each table names an uppercase `*_API_KEY` variable (never its value), HTTPS base URL and default model.
+Map model IDs to `chat` (Bearer, appends `/chat/completions`) or `messages` (API key, appends `/v1/messages`, optional separate `messages_url`).
+Without a models table the sole model uses Chat Completions.
+Use `provider = "name:model"` in config.toml for a startup default.
+
+
 For scripted sim, put an array of steps in `sim.json` in that config directory.
 Each step is an array of Chat Completions stream packets, without SSE framing. Optional packet field `at_ms` sets its offset from step start.
 Scripted calls execute real tools. In contrast, `smiddy replay --session 1 --provider sim` only replays recorded events.

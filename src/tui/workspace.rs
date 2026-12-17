@@ -254,7 +254,12 @@ impl Client<'_> {
         } else {
             f.render_widget(
                 Paragraph::new(format!(
-                    "Assistant  ·  {heading}{}",
+                    "Assistant  ·  {heading}{}{}",
+                    self.view
+                        .model
+                        .as_deref()
+                        .or(self.provider)
+                        .map_or_else(String::new, |m| format!("  ·  {m}")),
                     if self.pending.is_null() {
                         String::new()
                     } else {
@@ -281,7 +286,7 @@ impl Client<'_> {
                 v.error.clone()
             } else {
                 format!(
-                    "{action}  Esc Workspace  Ctrl+O tools  Ctrl+T Inspector  ↑↓ turn  Ctrl+C quit"
+                    "{action}  /model  Esc Workspace  Ctrl+O tools  Ctrl+T Inspector  ↑↓ turn  ^C quit"
                 )
             };
             f.render_widget(Paragraph::new(help), bar);
