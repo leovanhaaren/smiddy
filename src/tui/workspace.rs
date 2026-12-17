@@ -274,13 +274,57 @@ impl Client<'_> {
                 title,
             );
             self.view.conversation(f, body);
+            if let Some(Picker {
+                entries,
+                current,
+                at,
+            }) = &self.picker
+            {
+                let height = (entries.len() + 2).min(body.height as usize) as u16;
+                let visible = height.saturating_sub(2) as usize;
+                let start = (*at + 1).saturating_sub(visible);
+                let area = Rect {
+                    y: body.bottom() - height,
+                    height,
+                    ..body
+                };
+                let lines: Vec<Line> = entries
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(visible)
+                    .map(|(i, e)| {
+                        let mark = if i == *at { "> " } else { "  " };
+                        let now = if Some(i) == *current {
+                            "  (current)"
+                        } else {
+                            ""
+                        };
+                        let line = Line::from(format!("{mark}{e}{now}"));
+                        if i == *at { line.cyan().bold() } else { line }
+                    })
+                    .collect();
+                f.render_widget(ratatui::widgets::Clear, area);
+                f.render_widget(
+                    Paragraph::new(lines).block(Block::bordered().title(
+                        if !entries[0].contains(':') {
+                            "Model · providers.toml is empty"
+                        } else {
+                            "Model"
+                        },
+                    )),
+                    area,
+                );
+            }
             let v = &self.view;
             let action = if v.read_only {
                 "Read only"
             } else {
                 "Enter send"
             };
-            let help = if !self.notice.is_empty() {
+            let help = if self.picker.is_some() {
+                "↑↓/jk move  Enter select  Esc cancel".into()
+            } else if !self.notice.is_empty() {
                 self.notice.clone()
             } else if !v.error.is_empty() {
                 v.error.clone()

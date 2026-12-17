@@ -293,6 +293,12 @@ impl View {
     }
 }
 
+struct Picker {
+    entries: Vec<String>,
+    current: Option<usize>,
+    at: usize,
+}
+
 struct Client<'a> {
     paths: Paths,
     wire: Wire,
@@ -305,6 +311,7 @@ struct Client<'a> {
     filter: String,
     notice: String,
     pending: Value,
+    picker: Option<Picker>,
 }
 fn disconnected(e: &anyhow::Error) -> bool {
     e.is::<io::Error>() || e.to_string().starts_with("socket closed")
@@ -325,22 +332,20 @@ impl Client<'_> {
         ensure!(!self.view.read_only, "replay sessions are read only");
         if self.view.input.split_whitespace().next() == Some("/model") {
             let selection = self.view.input.trim_start()["/model".len()..].trim();
-            ensure!(!selection.is_empty(), "Use /model provider[:model]");
-            let picked = self.wire.call("model", json!({"provider":selection}))?;
-            self.view.model = Some(match picked["model"].as_str() {
-                Some(model) => format!(
-                    "{}:{model}",
-                    picked["name"].as_str().context("missing provider")?
-                ),
-                None => selection.into(),
-            });
-            self.view.input.clear();
-            self.view.error.clear();
-            self.notice = format!(
-                "Next reply: {} {}",
-                picked["name"].as_str().unwrap_or(""),
-                picked["model"].as_str().unwrap_or("")
-            );
+            if selection.is_empty() {
+                let provider = self.view.model.as_deref().or(self.provider);
+                let mut catalog = self.wire.call("models", json!({"provider":provider}))?;
+                let entries: Vec<String> = serde_json::from_value(catalog["entries"].take())?;
+                ensure!(!entries.is_empty(), "No models in providers.toml");
+                let current: Option<usize> = serde_json::from_value(catalog["current"].take())?;
+                self.picker = Some(Picker {
+                    entries,
+                    current,
+                    at: current.unwrap_or(0),
+                });
+            } else {
+                self.switch_model(selection.to_owned())?;
+            }
             return Ok(0);
         }
         self.notice.clear();
@@ -375,6 +380,24 @@ impl Client<'_> {
         self.view.error.clear();
         r["turn"].as_i64().context("missing turn")
     }
+    fn switch_model(&mut self, selection: String) -> Result<()> {
+        let picked = self.wire.call("model", json!({"provider":selection}))?;
+        self.view.model = Some(match picked["model"].as_str() {
+            Some(model) => format!(
+                "{}:{model}",
+                picked["name"].as_str().context("missing provider")?
+            ),
+            None => selection,
+        });
+        self.view.input.clear();
+        self.view.error.clear();
+        self.notice = format!(
+            "Next reply: {} {}",
+            picked["name"].as_str().unwrap_or(""),
+            picked["model"].as_str().unwrap_or("")
+        );
+        Ok(())
+    }
     fn key(&mut self, k: event::KeyEvent) {
         self.notice.clear();
         if let Err(e) = self.command(k) {
@@ -382,6 +405,27 @@ impl Client<'_> {
         }
     }
     fn command(&mut self, k: event::KeyEvent) -> Result<()> {
+        if let Some(Picker { entries, at, .. }) = &mut self.picker {
+            if k.modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                return Ok(());
+            }
+            match k.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *at = at.checked_sub(1).unwrap_or(entries.len() - 1)
+                }
+                KeyCode::Down | KeyCode::Char('j') => *at = (*at + 1) % entries.len(),
+                KeyCode::Esc => self.picker = None,
+                KeyCode::Enter => {
+                    let selection = entries[*at].clone();
+                    self.picker = None;
+                    self.switch_model(selection)?;
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
         if k.code == KeyCode::Char('t') && k.modifiers.contains(KeyModifiers::CONTROL) {
             if !self.workspace || self.selected().is_some() {
                 self.view.inspector.open(self.view.anchor);
@@ -622,6 +666,7 @@ pub fn run(paths: Paths, provider: Option<&str>, session: i64) -> Result<()> {
         filter: String::new(),
         notice: String::new(),
         pending: Value::Null,
+        picker: None,
         view: View {
             session,
             read_only: state["live"] == false,
