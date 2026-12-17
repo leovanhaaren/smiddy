@@ -86,7 +86,7 @@ fn e2() {
     ];
     for step in 1..=2 {
         let request = Request {
-            session: 1,
+            session: "synthetic-echo".into(),
             config: config.clone(),
             messages: messages.clone(),
             tools: vec![
@@ -131,6 +131,9 @@ fn e2() {
             let id = &msg["calls"][0]["id"];
             assert!(id.as_str().is_some_and(|s| s.len() <= 128));
             messages.push(json!({"role":"assistant","content":msg["text"],"tool_calls":[{"type":"function","id":id,"function":{"name":"echo","arguments":"{\"value\":\"blue\"}"}}]}));
+            if msg["thinking_blocks"].is_array() {
+                messages.last_mut().unwrap()["thinking_blocks"] = msg["thinking_blocks"].clone();
+            }
             messages.push(json!({"role":"tool","tool_call_id":id,"content":"blue"}));
         } else {
             assert!(

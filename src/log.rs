@@ -17,6 +17,7 @@ impl Log {
         -- S1-S3 allocated every additional session for read-only replay.
         CREATE TABLE IF NOT EXISTS live_sessions(id INTEGER PRIMARY KEY);
         INSERT OR IGNORE INTO live_sessions VALUES(1);
+        CREATE TABLE IF NOT EXISTS provider_sessions(session INTEGER PRIMARY KEY,identity TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS handled(session INTEGER,turn INTEGER,PRIMARY KEY(session,turn));
         CREATE TABLE IF NOT EXISTS events(
           session_id INTEGER NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL,
@@ -31,6 +32,18 @@ impl Log {
         let log = Self(db);
         log.rebuild()?;
         Ok(log)
+    }
+    pub fn provider_session(&self, session: i64) -> Result<String> {
+        // Allocate on first use, including pre-catalog sessions. Local row ids collide across homes.
+        self.0.execute(
+            "INSERT OR IGNORE INTO provider_sessions VALUES(?,lower(hex(randomblob(16))))",
+            [session],
+        )?;
+        Ok(self.0.query_row(
+            "SELECT identity FROM provider_sessions WHERE session=?",
+            [session],
+            |r| r.get(0),
+        )?)
     }
     pub fn blob(&self, text: &str) -> Result<String> {
         let id = format!("{:x}", Sha256::digest(text));

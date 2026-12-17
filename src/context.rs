@@ -29,6 +29,9 @@ pub fn messages(
             Some("user") => json!({"role":"user","content":data["text"]}),
             Some("attempt_settled") => {
                 let mut m = json!({"role":"assistant","content":data["text"]});
+                if data["thinking_blocks"].is_array() {
+                    m["thinking_blocks"] = data["thinking_blocks"].clone();
+                }
                 if data["reasoning_content"].is_string() {
                     m["reasoning_content"] = data["reasoning_content"].clone();
                 }

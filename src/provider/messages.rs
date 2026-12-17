@@ -5,7 +5,12 @@ pub(super) fn body(request: &Request) -> Result<Value> {
     let mut messages: Vec<Value> = Vec::new();
     let mut ids = std::collections::HashMap::new();
     let mut used = std::collections::HashSet::new();
-    for m in &request.messages[1..] {
+    let turn = request
+        .messages
+        .iter()
+        .rposition(|m| m["role"] == "user")
+        .context("missing user message")?;
+    for (index, m) in request.messages.iter().enumerate().skip(1) {
         let role = if m["role"] == "assistant" {
             "assistant"
         } else {
@@ -23,6 +28,12 @@ pub(super) fn body(request: &Request) -> Result<Value> {
                 .context("unmatched tool result")?;
             blocks.push(json!({"type":"tool_result","tool_use_id":id,"content":m["content"]}));
             continue;
+        }
+        // A provider switch starts a new user turn. Never forward a previous turn's signatures.
+        if index > turn
+            && let Some(thinking) = m["thinking_blocks"].as_array()
+        {
+            blocks.extend_from_slice(thinking);
         }
         if m["content"].as_str().is_some_and(|s| !s.is_empty()) {
             blocks.push(json!({"type":"text","text":m["content"]}));
@@ -119,7 +130,12 @@ impl Stream {
                             emit(json!({"kind":"text","text":s}))?
                         }
                     }
-                    "thinking" | "redacted_thinking" => (),
+                    "thinking" => emit(
+                        json!({"kind":"thinking_start","text":b["thinking"].as_str().unwrap_or("")}),
+                    )?,
+                    "redacted_thinking" => {
+                        emit(json!({"kind":"redacted_thinking","text":b["data"]}))?
+                    }
                     _ => bail!("unsupported block"),
                 }
                 self.block = Some(ty.into());
@@ -134,13 +150,21 @@ impl Stream {
                 (Some("thinking"), Some("thinking_delta")) => {
                     emit(json!({"kind":"reasoning","text":d["thinking"]}))?
                 }
-                (Some("thinking"), Some("signature_delta")) => (),
+                (Some("thinking"), Some("signature_delta")) => {
+                    emit(json!({"kind":"signature","text":d["signature"]}))?
+                }
                 _ => bail!("invalid block delta"),
             },
-            "content_block_stop" if self.block.take().is_some() => self.index += 1,
+            "content_block_stop" if self.block.is_some() => {
+                if self.block.take().as_deref() == Some("thinking") {
+                    emit(json!({"kind":"thinking_end"}))?;
+                }
+                self.index += 1;
+            }
             "message_delta" if self.block.is_none() => {
                 let reason = match d["stop_reason"].as_str() {
                     Some("tool_use") if self.calls > 0 => "tool_calls",
+                    Some("max_tokens") if self.calls == 0 => "length",
                     Some("end_turn" | "stop_sequence") if self.calls == 0 => "stop",
                     _ => bail!("incomplete Messages response"),
                 };

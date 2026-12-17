@@ -116,6 +116,107 @@ fn ambiguous_truncated_and_terminal_failures_are_atomic() {
     }
 }
 #[test]
+fn signed_thinking_is_only_replayed_for_messages_tool_continuations() {
+    let h = Home::new();
+    let mut first = messages(true).replace("\"index\":0", "\"index\":1");
+    let offset = first.find("data: {\"content_block\"").unwrap();
+    first.insert_str(offset,&sse(vec![
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"rea"}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"son"}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"first"}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"second"}}),
+        json!({"type":"content_block_stop","index":0})
+    ]));
+    let server = serve(
+        setup(&h),
+        vec![first, messages(false), messages(false), completion(false)],
+    );
+    ok(run(
+        &h,
+        "opencode-go",
+        "test\nagain\n/model explabs\nswitch",
+    ));
+    let requests = server.join().unwrap();
+    let signed = json!({"type":"thinking","thinking":"reason","signature":"firstsecond"});
+    let blocks = &requests[1]["messages"][1]["content"];
+    assert_eq!(blocks[0], signed);
+    assert_eq!(blocks[1]["type"], "tool_use");
+    assert!(
+        h.events().iter().any(
+            |e| e["event"] == "attempt_settled" && e["payload"]["thinking_blocks"][0] == signed
+        )
+    );
+    for r in &requests[2..] {
+        assert!(!r.to_string().contains("firstsecond"));
+    }
+    assert!(
+        h.cmd()
+            .args(["replay", "--session", "1", "--provider", "sim"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+#[test]
+fn go_chat_uses_one_reasoning_field_and_keeps_it_local() {
+    let h = Home::new();
+    let first = sse(vec![chat(
+        json!({"reasoning":"once","reasoning_content":"once"}),
+        Value::Null,
+    )]) + &completion(true);
+    let server = serve(setup(&h), vec![first, completion(false), completion(false)]);
+    ok(run(
+        &h,
+        "opencode-go:kimi-k3.1-pro",
+        "test\n/model openrouter\nswitch",
+    ));
+    let requests = server.join().unwrap();
+    assert_eq!(requests[1]["messages"][2]["reasoning_content"], "once");
+    assert!(!requests[2].to_string().contains("reasoning_content"));
+}
+#[test]
+fn id_only_and_shared_zero_calls() {
+    for index in [Value::Null, json!(0)] {
+        let h = Home::new();
+        let mut a = call("a");
+        let mut b = call("b");
+        for c in [&mut a, &mut b] {
+            c["index"] = index.clone();
+        }
+        let first =
+            sse(vec![chat(json!({"tool_calls":[a,b]}), json!("tool_calls"))]) + "data: [DONE]\n\n";
+        let server = serve(setup(&h), vec![first, completion(false)]);
+        ok(run(&h, "openrouter", "test"));
+        let requests = server.join().unwrap();
+        assert_eq!(requests[1]["messages"][3]["tool_call_id"], "a");
+        assert_eq!(requests[1]["messages"][4]["tool_call_id"], "b");
+    }
+}
+#[test]
+fn text_only_length_limit_keeps_partial_reply() {
+    for (name, reply) in [
+        (
+            "explabs",
+            completion(false).replace("\"stop\"", "\"length\""),
+        ),
+        (
+            "opencode-go",
+            messages(false).replace("end_turn", "max_tokens"),
+        ),
+    ] {
+        let h = Home::new();
+        let server = serve(setup(&h), vec![reply]);
+        assert!(ok(run(&h, name, "test")).contains("[truncated]"));
+        server.join().unwrap();
+        assert_eq!(
+            h.events().last().unwrap()["payload"],
+            json!({"truncated":true,"text":"Done 世界"})
+        );
+    }
+}
+#[test]
 fn compatible_chat_stop_with_complete_call() {
     let h = Home::new();
     let server = serve(

@@ -35,6 +35,11 @@ pub fn settings(paths: &Paths, override_name: Option<&str>) -> Result<(Value, St
         .map_err(|_| anyhow::anyhow!("invalid config.toml"))?;
     let providers: toml::Table = toml::from_str(&read("providers.toml")?)
         .map_err(|_| anyhow::anyhow!("invalid providers.toml"))?;
+    for p in providers.values() {
+        if let Some(auth) = p.get("auth_env").and_then(|v| v.as_str()) {
+            agent::protect(auth);
+        }
+    }
     let name = override_name
         .or_else(|| cfg.get("provider")?.as_str())
         .context("missing provider")?;
@@ -130,7 +135,7 @@ mod live;
 mod messages;
 
 pub struct Request {
-    pub session: i64,
+    pub session: String,
     pub config: Value,
     pub messages: Vec<Value>,
     pub tools: Vec<Value>,
@@ -151,18 +156,50 @@ pub struct Response {
     reasoning: String,
     retain_reasoning: bool,
     router: bool,
-    http: bool,
+    signature: String,
+    thinking: Vec<Value>,
+    unindexed: Vec<PartialCall>,
 }
 impl Response {
     pub fn for_request(request: &Request) -> Self {
         Self {
             router: request.config["name"] == "openrouter",
-            http: request.config["name"] != "sim",
             ..Self::default()
         }
     }
+    fn partial(&mut self, delta: &Value) -> Result<&mut PartialCall> {
+        let id = delta["id"].as_str().filter(|s| !s.is_empty());
+        if !delta["index"].is_null() {
+            let index = delta["index"].as_u64().context("invalid call index")?;
+            let slot = self.calls.entry(index).or_default();
+            if index != 0 || slot.id.is_none() || slot.id.as_deref() == id || id.is_none() {
+                ensure!(
+                    index != 0 || id.is_some() || self.unindexed.is_empty(),
+                    "ambiguous call"
+                );
+                return Ok(slot);
+            }
+            // Some Chat streams send zero for every call. Once shared, zero alone is ambiguous.
+        } else if let Some(slot) = self
+            .calls
+            .values_mut()
+            .find(|c| id.is_some() && c.id.as_deref() == id)
+        {
+            return Ok(slot);
+        }
+        let id = id.context("missing call identity")?;
+        if let Some(n) = self
+            .unindexed
+            .iter()
+            .position(|c| c.id.as_deref() == Some(id))
+        {
+            return Ok(&mut self.unindexed[n]);
+        }
+        self.unindexed.push(PartialCall::default());
+        Ok(self.unindexed.last_mut().unwrap())
+    }
     pub fn consume(&mut self, chunks: &[Value]) -> Result<()> {
-        let secrets: Vec<_> = agent::secrets().collect();
+        let secrets = agent::secrets();
         for delta in chunks {
             if let Some(reason) = &self.finish_reason {
                 ensure!(
@@ -173,6 +210,16 @@ impl Response {
             }
             let target = match delta["kind"].as_str() {
                 Some("text") => &mut self.text,
+                Some("thinking_start") => &mut self.reasoning,
+                Some("signature") => &mut self.signature,
+                Some("thinking_end") => {
+                    self.thinking.push(json!({"type":"thinking","thinking":std::mem::take(&mut self.reasoning),"signature":std::mem::take(&mut self.signature)}));
+                    continue;
+                }
+                Some("redacted_thinking") => {
+                    self.thinking.push(json!({"type":"redacted_thinking","data":delta["text"].as_str().context("missing redacted block")?}));
+                    continue;
+                }
                 Some("reasoning") => {
                     self.retain_reasoning |= delta["replay"] == true;
                     &mut self.reasoning
@@ -187,8 +234,7 @@ impl Response {
                     continue;
                 }
                 Some("tool-arg") => {
-                    let index = delta["index"].as_u64().context("missing call index")?;
-                    let call = self.calls.entry(index).or_default();
+                    let call = self.partial(delta)?;
                     for (key, slot) in [("id", &mut call.id), ("name", &mut call.name)] {
                         if !delta[key].is_null() {
                             let value = delta[key].as_str().context("invalid call field")?;
@@ -224,13 +270,12 @@ impl Response {
     }
     fn finish_with(self, validate: fn(&str, &Value) -> Result<()>) -> Result<Value> {
         let stop = self.finish_reason.as_deref();
-        ensure!(!self.http || stop != Some("length"), "truncated response");
         ensure!(
             !self.router || stop != Some("stop") || !self.text.trim().is_empty(),
             "empty OpenRouter stop"
         );
         let mut message = json!({"text":self.text});
-        if self.calls.is_empty() {
+        if self.calls.is_empty() && self.unindexed.is_empty() {
             ensure!(
                 !self.text.is_empty()
                     && matches!(
@@ -249,16 +294,29 @@ impl Response {
             );
             let mut ids = std::collections::HashSet::new();
             let mut calls = Vec::new();
-            for (expected, (index, call)) in self.calls.into_iter().enumerate() {
+            ensure!(
+                self.calls.keys().copied().eq(0..self.calls.len() as u64),
+                "missing call index"
+            );
+            for call in self.calls.into_values().chain(self.unindexed) {
                 let id = call.id.context("missing id")?;
                 let name = call.name.context("missing name")?;
                 ensure!(
-                    index == expected as u64 && !id.is_empty() && ids.insert(id.clone()),
+                    !id.is_empty() && ids.insert(id.clone()),
                     "invalid call identity"
                 );
                 let args: Value = serde_json::from_str(&call.args)?;
                 validate(&name, &args)?;
                 calls.push(json!({"id":id,"name":name,"args":args}));
+            }
+            if !self.thinking.is_empty() {
+                ensure!(
+                    self.thinking
+                        .iter()
+                        .all(|b| b["type"] == "redacted_thinking" || b["signature"] != ""),
+                    "unsigned thinking"
+                );
+                message["thinking_blocks"] = Value::Array(self.thinking);
             }
             if self.retain_reasoning {
                 message["reasoning_content"] = json!(self.reasoning);
@@ -284,8 +342,14 @@ fn decode(data: &str, start: Instant, tx: &Emit, go: bool) -> Result<bool> {
     );
     let d = &choice["delta"];
     for (field, kind) in [
-        ("reasoning", "reasoning"),
-        ("reasoning_content", "reasoning"),
+        (
+            if d["reasoning"].as_str().is_some_and(|s| !s.is_empty()) {
+                "reasoning"
+            } else {
+                "reasoning_content"
+            },
+            "reasoning",
+        ),
         ("content", "text"),
     ] {
         if let Some(text) = d[field].as_str().filter(|t| !t.is_empty()) {
@@ -385,6 +449,7 @@ impl Request {
             let mut request = reqwest::blocking::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
+                // The blocking Response's Read impl applies this per read, not per stream.
                 .timeout(Duration::from_secs(180))
                 .build()?
                 .post(format!("{base}/{suffix}"));
@@ -402,6 +467,7 @@ impl Request {
                 // Replay Go reasoning only for tool continuations in this turn, never to another provider.
                 let mut continuation = go;
                 for m in messages.iter_mut().rev() {
+                    m.as_object_mut().unwrap().remove("thinking_blocks");
                     continuation &= m["role"] != "user";
                     if !continuation {
                         m.as_object_mut().unwrap().remove("reasoning_content");

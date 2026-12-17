@@ -13,6 +13,7 @@ use std::{
 pub fn setup(h: &Home) -> TcpListener {
     assert!(
         h.cmd()
+            .env("UNRELATED_API_KEY", "a")
             .env("OPENROUTER_API_KEY", "router-test-value")
             .env("OPENCODE_API_KEY", "go-test-value")
             .arg("status")

@@ -61,10 +61,32 @@ fn shipped_routes_session_and_restart() {
             .status
             .success()
     );
-    let server = serve(socket, vec![completion(false)]);
+    let server = serve(socket, vec![completion(false), messages(false)]);
     ok(run(&h, "extra", "next"));
-    assert_eq!(server.join().unwrap()[0]["path"], "/extra/chat/completions");
-    let db = fs::read(h.db()).unwrap();
+    assert!(
+        h.cmd()
+            .env("OPENCODE_API_KEY", "go-test-value")
+            .args(["daemon", "restart"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    ok(run(&h, "opencode-go", "same session"));
+    let restarted = server.join().unwrap();
+    assert_eq!(restarted[0]["path"], "/extra/chat/completions");
+    assert_eq!(restarted[1]["session"], calls[2]["session"]);
+    let connection = rusqlite::Connection::open(h.db()).unwrap();
+    let mut db = fs::read(h.db()).unwrap();
+    db.extend(fs::read(h.db().with_extension("db-wal")).unwrap());
+    for bytes in connection
+        .prepare("SELECT bytes FROM blobs")
+        .unwrap()
+        .query_map([], |row| row.get::<_, Vec<u8>>(0))
+        .unwrap()
+    {
+        db.extend(bytes.unwrap());
+    }
     for value in [common::KEY, "router-test-value", "go-test-value"] {
         assert!(!db.windows(value.len()).any(|w| w == value.as_bytes()));
         assert!(!serde_json::to_string(&h.events()).unwrap().contains(value));

@@ -14,11 +14,29 @@ pub fn database(db: &Shared) -> Result<std::sync::MutexGuard<'_, Log>> {
         .map_err(|_| anyhow::anyhow!("event writer unavailable; run smiddy daemon restart"))
 }
 
-pub fn secrets() -> impl Iterator<Item = String> {
-    env::vars_os()
-        .filter(|(k, _)| k.to_string_lossy().ends_with("_API_KEY"))
-        .filter_map(|(_, v)| v.into_string().ok())
-        .filter(|k| !k.is_empty())
+// Keep names, not values. A catalog edit must not unprotect a still-running request.
+static AUTH_NAMES: std::sync::LazyLock<Mutex<std::collections::BTreeSet<String>>> =
+    std::sync::LazyLock::new(|| {
+        Mutex::new(
+            ["EXPLABS_API_KEY", "OPENROUTER_API_KEY", "OPENCODE_API_KEY"]
+                .map(str::to_owned)
+                .into(),
+        )
+    });
+
+pub fn protect(name: &str) {
+    if name.ends_with("_API_KEY") {
+        AUTH_NAMES.lock().unwrap().insert(name.to_string());
+    }
+}
+pub fn secrets() -> Vec<String> {
+    AUTH_NAMES
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|name| env::var(name).ok())
+        .filter(|v| !v.is_empty())
+        .collect()
 }
 
 pub fn check_secret(value: &Value) -> Result<()> {
@@ -394,9 +412,17 @@ fn consume(job: &Job, pos: Position, intent: &Value) -> Result<Value> {
                 )?);
             }
         }
+        let config = load(&log, &intent["config"])?;
+        if let Some(name) = config["auth_env"].as_str() {
+            protect(name);
+        }
         Request {
-            session: job.session,
-            config: load(&log, &intent["config"])?,
+            session: if config["name"] == "opencode-go" {
+                log.provider_session(job.session)?
+            } else {
+                String::new()
+            },
+            config,
             messages: log.messages(
                 job.session,
                 &intent["context"],
