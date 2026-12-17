@@ -183,9 +183,9 @@ fn main() -> Result<()> {
         }
         ["--session", id] => tui::run(paths, None, id.parse()?),
         [] => tui::run(paths, None, 1),
-        ["--provider", name @ ("sim" | "explabs")] => tui::run(paths, Some(name), 1),
+        ["--provider", name] => tui::run(paths, Some(name), 1),
         _ => bail!(
-            "usage: smiddy [--provider sim|explabs] | --session ID | log --session ID --json (JSON Lines) | replay --session ID --provider sim | status | daemon [stop|restart] | bench ..."
+            "usage: smiddy [--provider NAME[:MODEL]] | --session ID | log --session ID --json (JSON Lines) | replay --session ID --provider sim | status | daemon [stop|restart] | bench ..."
         ),
     }
 }

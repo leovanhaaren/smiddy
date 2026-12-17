@@ -254,7 +254,11 @@ impl Client<'_> {
         } else {
             f.render_widget(
                 Paragraph::new(format!(
-                    "Assistant  ·  {heading}{}",
+                    "Assistant  ·  {heading}{}{}",
+                    self.view
+                        .model
+                        .as_ref()
+                        .map_or_else(String::new, |m| format!("  ·  {m}")),
                     if self.pending.is_null() {
                         String::new()
                     } else {

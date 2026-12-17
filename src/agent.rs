@@ -14,10 +14,15 @@ pub fn database(db: &Shared) -> Result<std::sync::MutexGuard<'_, Log>> {
         .map_err(|_| anyhow::anyhow!("event writer unavailable; run smiddy daemon restart"))
 }
 
+pub fn secrets() -> impl Iterator<Item = String> {
+    env::vars_os()
+        .filter(|(k, _)| k.to_string_lossy().ends_with("_API_KEY"))
+        .filter_map(|(_, v)| v.into_string().ok())
+        .filter(|k| !k.is_empty())
+}
+
 pub fn check_secret(value: &Value) -> Result<()> {
-    if let Ok(key) = env::var("EXPLABS_API_KEY")
-        && !key.is_empty()
-    {
+    for key in secrets() {
         fn contains(v: &Value, key: &str) -> bool {
             match v {
                 Value::String(s) => s.contains(key),
@@ -390,6 +395,7 @@ fn consume(job: &Job, pos: Position, intent: &Value) -> Result<Value> {
             }
         }
         Request {
+            session: job.session,
             config: load(&log, &intent["config"])?,
             messages: log.messages(
                 job.session,
@@ -409,8 +415,8 @@ fn consume(job: &Job, pos: Position, intent: &Value) -> Result<Value> {
     };
     let start = Instant::now();
     let (tx, rx) = mpsc::sync_channel(64);
+    let mut reply = provider::Response::for_request(&request);
     let worker = thread::spawn(move || request.stream(start, tx));
-    let mut reply = provider::Response::default();
     crate::batch::drain(
         || start.elapsed(),
         |timeout| match rx.recv_timeout(timeout) {
