@@ -5,6 +5,20 @@ mod native;
 mod workspace;
 use workspace::*;
 #[test]
+fn workspace_benchmark_frames_with_attention_elsewhere() {
+    let h = common::Home::new();
+    h.status();
+    h.rpc("create", serde_json::json!({}));
+    h.prompt("sim");
+    let mut ui = Ui::new(&h);
+    ui.expect("a", "> a▏");
+    ui.expect(ESC, "Workspace");
+    ui.expect("j", "Session 2  ·");
+    let focused = ui.expect(ENTER, "Session 2  ·");
+    assert!(focused.contains("Session 1 finished") && focused.contains("Session 2 idle"));
+}
+
+#[test]
 fn long_reply_scroll_survives_switch() {
     let h = common::Home::new();
     let mut ui = Ui::new(&h);

@@ -99,6 +99,14 @@ impl Client<'_> {
         } else {
             format!("   {current}{attention}")
         };
+        // With attention elsewhere, keep the focused session/turn marker used by
+        // the Workspace benchmark before spending space on model and shortcut.
+        if !self.pending.is_null() && !same {
+            let focused = format!("Assistant  {heading}{}", status.trim_end_matches("  Esc o"));
+            if fits(&focused, width) {
+                return focused;
+            }
+        }
         for title in [
             format!("Assistant  ·  {heading}{model}{status}"),
             format!("Assistant  ·  turn {turn}{model}{status}"),
